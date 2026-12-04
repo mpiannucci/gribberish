@@ -191,44 +191,46 @@ impl DataRepresentationTemplate<f64> for ComplexPackingDataRepresentationTemplat
                 || (has_secondary_missing && field_bits != 0 && value == all_ones - 1)
         };
 
+        let scaled = izip!(group_references, group_widths, group_lengths)
+            .flat_map(|(reference, width, length)| {
+                let n_bits = (width * length) as usize;
+                let group_values = (0..length).map(move |i| {
+                    let value = if width == 0 {
+                        0u32
+                    } else {
+                        bits[pos + (i * width) as usize
+                            ..pos + (i * width) as usize + width as usize]
+                            .load_be::<u32>()
+                    };
+                    let missing = if width == 0 {
+                        is_missing(reference, nbits)
+                    } else {
+                        is_missing(value, width as usize)
+                    };
+                    if missing {
+                        f64::NAN
+                    } else {
+                        let raw = as_signed!(value, 32, i32);
+                        (raw + reference as i32) as f64
+                    }
+                });
+
+                pos += n_bits;
+
+                group_values
+            })
+            .scale_value_by(
+                self.binary_scale_factor(),
+                self.decimal_scale_factor(),
+                self.reference_value(),
+            );
+
+        // `flat_map` can't report its length, so size the output from the header
+        // to avoid growing it by doubling. A bad count just skips the reservation.
         let count = DataRepresentationSection::from_data(&self.data).data_point_count();
-        let mut values = Vec::with_capacity(count);
-        values.extend(
-            izip!(group_references, group_widths, group_lengths)
-                .flat_map(|(reference, width, length)| {
-                    let n_bits = (width * length) as usize;
-                    let group_values = (0..length).map(move |i| {
-                        let value = if width == 0 {
-                            0u32
-                        } else {
-                            bits[pos + (i * width) as usize
-                                ..pos + (i * width) as usize + width as usize]
-                                .load_be::<u32>()
-                        };
-                        let missing = if width == 0 {
-                            is_missing(reference, nbits)
-                        } else {
-                            is_missing(value, width as usize)
-                        };
-                        if missing {
-                            f64::NAN
-                        } else {
-                            let raw = as_signed!(value, 32, i32);
-                            (raw + reference as i32) as f64
-                        }
-                    });
-
-                    pos += n_bits;
-
-                    group_values
-                })
-                .scale_value_by(
-                    self.binary_scale_factor(),
-                    self.decimal_scale_factor(),
-                    self.reference_value(),
-                ),
-        );
-
+        let mut values = Vec::new();
+        let _ = values.try_reserve_exact(count);
+        values.extend(scaled);
         Ok(values)
     }
 }

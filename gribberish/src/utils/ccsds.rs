@@ -803,7 +803,7 @@ impl InternalState {
     }
 }
 
-fn read_u32_from_bytes(bytes: &[u8], bytes_per_sample: usize) -> Vec<f64> {
+fn bytes_to_sample_values(bytes: &[u8], bytes_per_sample: usize) -> Vec<f64> {
     if bytes_per_sample == 0 || bytes_per_sample > 4 {
         return Vec::new();
     }
@@ -922,11 +922,10 @@ pub fn extract_ccsds_data(
 
     // Flush remaining data
     state.flush_kind();
-    // Raw samples as f64: exact for every width up to 32 bits, and already the
-    // final value type, so the caller can scale in place without another buffer.
-    let decompressed_data: Vec<f64> =
-        read_u32_from_bytes(state.next_out.as_slice(), state.bytes_per_sample);
-    Ok(decompressed_data)
+    Ok(bytes_to_sample_values(
+        state.next_out.as_slice(),
+        state.bytes_per_sample,
+    ))
 }
 
 #[cfg(test)]

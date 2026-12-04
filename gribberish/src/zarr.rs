@@ -149,24 +149,16 @@ impl GribberishCodec {
     }
 }
 
-/// The element types the codec decodes to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutputType {
-    Float32,
-    Float64,
-}
-
-impl OutputType {
-    fn of(data_type: &DataType) -> Result<Self, CodecError> {
-        if data_type.is::<Float64DataType>() {
-            Ok(Self::Float64)
-        } else if data_type.is::<Float32DataType>() {
-            Ok(Self::Float32)
-        } else {
-            Err(CodecError::Other(format!(
-                "the gribberish codec only decodes to float32 or float64, not {data_type}"
-            )))
-        }
+/// The native-endian bytes of `values` as `data_type`, reusing their buffer.
+fn output_bytes<'a>(values: &'a mut [f64], data_type: &DataType) -> Result<&'a [u8], CodecError> {
+    if data_type.is::<Float64DataType>() {
+        Ok(bytemuck::cast_slice(values))
+    } else if data_type.is::<Float32DataType>() {
+        Ok(narrow_to_f32_in_place(values))
+    } else {
+        Err(CodecError::Other(format!(
+            "the gribberish codec only decodes to float32 or float64, not {data_type}"
+        )))
     }
 }
 
@@ -265,22 +257,16 @@ impl ArrayToBytesCodecTraits for GribberishCodec {
         _fill_value: &FillValue,
         _options: &CodecOptions,
     ) -> Result<ArrayBytes<'a>, CodecError> {
-        let output_type = OutputType::of(data_type)?;
         let mut values = self.decode_chunk_values(&bytes, shape)?;
-
-        // Decoded array bytes are native-endian. `ArrayBytes` must own a byte
-        // buffer, so this is one exact-size copy; `decode_into` avoids it.
-        let bytes: Vec<u8> = match output_type {
-            OutputType::Float64 => bytemuck::cast_slice(&values).to_vec(),
-            OutputType::Float32 => narrow_to_f32_in_place(&mut values).to_vec(),
-        };
-
+        // `ArrayBytes` must own its bytes, so this is one exact-size copy;
+        // `decode_into` avoids it.
+        let bytes = output_bytes(&mut values, data_type)?.to_vec();
         Ok(ArrayBytes::from(Cow::Owned(bytes)))
     }
 
     /// Decode straight from the decoded values into the caller's output, without
     /// building an intermediate byte buffer as the default `decode` + copy does.
-    /// `zarrs` calls this when gribberish is the only codec in the chain.
+    /// `zarrs` calls this when the chain has no array-to-array codecs.
     fn decode_into(
         &self,
         bytes: ArrayBytesRaw<'_>,
@@ -290,19 +276,13 @@ impl ArrayToBytesCodecTraits for GribberishCodec {
         output_target: ArrayBytesDecodeIntoTarget<'_>,
         _options: &CodecOptions,
     ) -> Result<(), CodecError> {
-        let output_type = OutputType::of(data_type)?;
         let ArrayBytesDecodeIntoTarget::Fixed(output) = output_target else {
             return Err(CodecError::Other(
                 "the gribberish codec only decodes to fixed-size float data".to_string(),
             ));
         };
         let mut values = self.decode_chunk_values(&bytes, shape)?;
-
-        let decoded: &[u8] = match output_type {
-            OutputType::Float64 => bytemuck::cast_slice(&values),
-            OutputType::Float32 => narrow_to_f32_in_place(&mut values),
-        };
-        output.copy_from_slice(decoded)?;
+        output.copy_from_slice(output_bytes(&mut values, data_type)?)?;
         Ok(())
     }
 }

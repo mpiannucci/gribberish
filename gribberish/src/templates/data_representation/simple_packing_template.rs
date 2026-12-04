@@ -85,9 +85,7 @@ impl DataRepresentationTemplate<f64> for SimplePackingDataRepresentationTemplate
             return Ok(vec![self.reference_value() as f64; count]);
         }
 
-        // `chunks` yields the same values as stepping by `bits_per_val` (the last
-        // chunk may be short), but reports an exact length so `collect`
-        // allocates the output once.
+        // `chunks` reports an exact length, so `collect` allocates once.
         let values = bits
             .chunks(bits_per_val)
             .map(|value_bits| value_bits.load_be::<u32>())

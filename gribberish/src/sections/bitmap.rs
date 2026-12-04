@@ -29,12 +29,11 @@ impl<'a> BitmapSection<'a> {
             return vec![f64::NAN; bitmask.len()];
         }
 
-        // Spread the packed values out in place, back to front. Point `i` takes
-        // packed value `src`, the number of set bits before it, so `src <= i`
-        // and that slot has not been overwritten yet.
+        // Grow to exactly the grid size (plain `resize` may double capacity),
+        // then spread the packed values out in place, back to front. Point `i`
+        // takes packed value `src`, the number of set bits before it, so
+        // `src <= i` and that slot has not been overwritten yet.
         let mut data = unmapped_data;
-        // Grow to exactly the grid size: plain `resize` would round capacity up
-        // to double the packed length.
         data.reserve_exact(bitmask.len().saturating_sub(data.len()));
         data.resize(bitmask.len(), 0.0);
         let mut src = defined;

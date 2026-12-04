@@ -119,7 +119,8 @@ impl DataRepresentationTemplate<f64> for CCSDSDataRepresentationTemplate {
             bits_per_val,
         )?;
 
-        // Scale in place: the decoder already returns one f64 per sample.
+        // The decoder returns raw samples as f64 (exact up to 32 bits), so scale
+        // them in place rather than into a second buffer.
         scale_values_in_place(
             &mut values,
             self.binary_scale_factor(),

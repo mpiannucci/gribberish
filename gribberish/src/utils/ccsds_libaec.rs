@@ -166,19 +166,15 @@ pub fn extract_ccsds_data(
     })?;
 
     // Convert bytes to raw sample values, matching the pure Rust interface.
-    // `f64` holds every sample up to 32 bits exactly and is the final value type,
-    // so the caller can scale in place without another buffer.
     // libaec outputs bytes in the byte order specified by AEC_DATA_MSB
     // in the compression_options_mask from the GRIB2 file.
     let big_endian = (compression_options_mask as u32 & AEC_DATA_MSB) != 0;
-    let values = bytes_to_sample_values(
+    bytes_to_sample_values(
         &decompressed_bytes,
         bits_per_sample,
         num_samples,
         big_endian,
-    )?;
-
-    Ok(values)
+    )
 }
 
 /// Convert decompressed bytes to raw (unscaled) sample values.
