@@ -661,6 +661,7 @@ version = "1.11.0"
 dependencies = [
  "bitflags 2.6.0",
  "bitvec",
+ "bytemuck",
  "chrono",
  "clap",
  "gribberish-macros",

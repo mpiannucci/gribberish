@@ -102,41 +102,36 @@ impl Grib1BinaryDataSection {
             num_values
         };
 
-        let mut packed_values = Vec::with_capacity(num_packed_values);
+        // Size for the full grid up front so the bitmap expansion below needs
+        // no second buffer or reallocation.
+        let mut values = Vec::with_capacity(bitmap.map_or(num_packed_values, |b| b.len()));
 
-        // Unpack bit-packed values
+        // Unpack bit-packed values and apply Y = R + (X * 2^E)
+        // where Y = unpacked value, R = reference, X = packed value, E = binary scale
         let mut bit_offset = 0;
         for _ in 0..num_packed_values {
-            let value = read_bits(&self.data, data_offset * 8 + bit_offset, num_bits);
-            packed_values.push(value);
+            let x = read_bits(&self.data, data_offset * 8 + bit_offset, num_bits);
+            values.push(reference + (x as f64 * scale_factor));
             bit_offset += num_bits;
         }
 
-        // Apply formula: Y = R + (X * 2^E)
-        // where Y = unpacked value, R = reference, X = packed value, E = binary scale
-        let unpacked_values: Vec<f64> = packed_values
-            .into_iter()
-            .map(|x| reference + (x as f64 * scale_factor))
-            .collect();
-
-        // If bitmap exists, expand to full grid with missing values
+        // If bitmap exists, expand to full grid with missing values, in place
+        // and back to front: point `i` takes packed value `src`, the number of
+        // valid points before it, so `src <= i` and that slot is still unread.
         if let Some(bmap) = bitmap {
-            let mut result = Vec::with_capacity(num_values);
-            let mut packed_idx = 0;
-
-            for &is_valid in bmap {
-                if is_valid {
-                    result.push(unpacked_values[packed_idx]);
-                    packed_idx += 1;
+            values.resize(bmap.len(), f64::NAN);
+            let mut src = num_packed_values;
+            for (i, &is_valid) in bmap.iter().enumerate().rev() {
+                values[i] = if is_valid {
+                    src -= 1;
+                    values[src]
                 } else {
-                    result.push(f64::NAN);
-                }
+                    f64::NAN
+                };
             }
-
-            Ok(result)
-        } else {
-            Ok(unpacked_values)
         }
+
+        Ok(values)
     }
 }
 

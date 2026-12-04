@@ -113,7 +113,7 @@ pub fn extract_ccsds_data(
     avail_out: usize,
     reference_sample_interval: u16,
     bits_per_sample: usize,
-) -> Result<Vec<f32>, GribberishError> {
+) -> Result<Vec<f64>, GribberishError> {
     // Validate inputs
     if data.is_empty() {
         return Err(GribberishError::MessageError(
@@ -165,28 +165,30 @@ pub fn extract_ccsds_data(
         }
     })?;
 
-    // Convert bytes to f32 values to match pure Rust interface.
+    // Convert bytes to raw sample values, matching the pure Rust interface.
+    // `f64` holds every sample up to 32 bits exactly and is the final value type,
+    // so the caller can scale in place without another buffer.
     // libaec outputs bytes in the byte order specified by AEC_DATA_MSB
     // in the compression_options_mask from the GRIB2 file.
     let big_endian = (compression_options_mask as u32 & AEC_DATA_MSB) != 0;
-    let f32_values = bytes_to_f32_values(
+    let values = bytes_to_sample_values(
         &decompressed_bytes,
         bits_per_sample,
         num_samples,
         big_endian,
     )?;
 
-    Ok(f32_values)
+    Ok(values)
 }
 
-/// Convert decompressed bytes to f32 values as expected by GRIB2 processing.
+/// Convert decompressed bytes to raw (unscaled) sample values.
 /// The byte order matches the AEC_DATA_MSB flag from the GRIB2 file.
-fn bytes_to_f32_values(
+fn bytes_to_sample_values(
     bytes: &[u8],
     bits_per_sample: usize,
     num_samples: usize,
     big_endian: bool,
-) -> Result<Vec<f32>, GribberishError> {
+) -> Result<Vec<f64>, GribberishError> {
     let storage_size = if bits_per_sample <= 8 {
         1
     } else if bits_per_sample <= 16 {
@@ -247,7 +249,7 @@ fn bytes_to_f32_values(
             value
         };
 
-        values.push(masked_value as f32);
+        values.push(masked_value as f64);
     }
 
     Ok(values)
@@ -280,7 +282,7 @@ mod tests {
     fn test_extract_ccsds_data_zero_bits() {
         let result = extract_ccsds_data(vec![1, 2, 3, 4], 16, 0, 100, 128, 0);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), Vec::<f32>::new());
+        assert_eq!(result.unwrap(), Vec::<f64>::new());
     }
 
     #[test]
@@ -290,44 +292,44 @@ mod tests {
     }
 
     #[test]
-    fn test_bytes_to_f32_values_8bit() {
+    fn test_bytes_to_sample_values_8bit() {
         let bytes = vec![0x10, 0x20, 0x30, 0x40];
-        let result = bytes_to_f32_values(&bytes, 8, 4, true).unwrap();
+        let result = bytes_to_sample_values(&bytes, 8, 4, true).unwrap();
         assert_eq!(result, vec![16.0, 32.0, 48.0, 64.0]);
     }
 
     #[test]
-    fn test_bytes_to_f32_values_16bit() {
+    fn test_bytes_to_sample_values_16bit() {
         let bytes = vec![0x12, 0x34, 0x56, 0x78]; // Big-endian 0x1234, 0x5678
-        let result = bytes_to_f32_values(&bytes, 16, 2, true).unwrap();
+        let result = bytes_to_sample_values(&bytes, 16, 2, true).unwrap();
         assert_eq!(result, vec![4660.0, 22136.0]);
     }
 
     #[test]
-    fn test_bytes_to_f32_values_32bit() {
+    fn test_bytes_to_sample_values_32bit() {
         let bytes = vec![0x12, 0x34, 0x56, 0x78, 0x56, 0x78, 0x9A, 0xBC];
-        let result = bytes_to_f32_values(&bytes, 32, 2, true).unwrap();
+        let result = bytes_to_sample_values(&bytes, 32, 2, true).unwrap();
         assert_eq!(result, vec![305419896.0, 1450744508.0]);
     }
 
     #[test]
-    fn test_bytes_to_f32_values_insufficient_data() {
+    fn test_bytes_to_sample_values_insufficient_data() {
         let bytes = vec![0x10, 0x20]; // 2 bytes, but need 4 for 2 samples of 16-bit
-        let result = bytes_to_f32_values(&bytes, 16, 2, true);
+        let result = bytes_to_sample_values(&bytes, 16, 2, true);
         assert!(result.is_err());
     }
 
     #[test]
-    fn test_bytes_to_f32_values_bit_masking() {
+    fn test_bytes_to_sample_values_bit_masking() {
         let bytes = vec![0xFF]; // All bits set
-        let result = bytes_to_f32_values(&bytes, 4, 1, true).unwrap(); // Only 4 bits should be used
+        let result = bytes_to_sample_values(&bytes, 4, 1, true).unwrap(); // Only 4 bits should be used
         assert_eq!(result, vec![15.0]); // Should be masked to 4 bits
     }
 
     #[test]
-    fn test_bytes_to_f32_values_little_endian() {
+    fn test_bytes_to_sample_values_little_endian() {
         let bytes = vec![0x12, 0x34, 0x56, 0x78]; // Little-endian 0x3412, 0x7856
-        let result = bytes_to_f32_values(&bytes, 16, 2, false).unwrap();
+        let result = bytes_to_sample_values(&bytes, 16, 2, false).unwrap();
         assert_eq!(result, vec![13330.0, 30806.0]);
     }
 

@@ -248,7 +248,8 @@ impl DataRepresentationTemplate<f64> for ComplexSpatialPackingDataRepresentation
         let reference_value = self.reference_value() as f64;
         let scale = |x: i32| -> f64 { (x as f64 * bscale + reference_value) * dscale };
 
-        let mut values: Vec<f64> = Vec::new();
+        let count = DataRepresentationSection::from_data(&self.data).data_point_count();
+        let mut values: Vec<f64> = Vec::with_capacity(count);
         // Running reconstruction state over the *defined* value stream.
         let mut prev = 0i32; // most recent reconstructed value
         let mut prev2 = 0i32; // the one before that

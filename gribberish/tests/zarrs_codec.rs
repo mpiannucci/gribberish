@@ -183,3 +183,84 @@ fn unsupported_data_type_is_an_error() {
     );
     assert!(result.is_err());
 }
+
+/// Write an array of `copies` chunks stacked along a leading axis, each holding
+/// `chunk`, and read the whole array back. Reading more than one chunk makes
+/// zarrs decode each one straight into the output with `decode_into`.
+fn decode_stacked<T: zarrs::array::ElementOwned>(
+    configuration: serde_json::Value,
+    chunk_shape: &[usize],
+    data_type: &str,
+    chunk: Vec<u8>,
+    copies: usize,
+) -> Vec<T> {
+    let store = Arc::new(MemoryStore::new());
+    let chunk_shape: Vec<usize> = std::iter::once(1)
+        .chain(chunk_shape.iter().copied())
+        .collect();
+    let mut shape = chunk_shape.clone();
+    shape[0] = copies;
+    let metadata = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": shape,
+        "data_type": data_type,
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunk_shape}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": "NaN",
+        "codecs": [{"name": "gribberish", "configuration": configuration}],
+    });
+    store
+        .set(
+            &StoreKey::new("arr/zarr.json").unwrap(),
+            serde_json::to_vec(&metadata).unwrap().into(),
+        )
+        .unwrap();
+    for i in 0..copies {
+        let rest = vec!["0"; chunk_shape.len() - 1].join("/");
+        store
+            .set(
+                &StoreKey::new(format!("arr/c/{i}/{rest}")).unwrap(),
+                chunk.clone().into(),
+            )
+            .unwrap();
+    }
+
+    let array = Array::open(store, "/arr").expect("failed to open array");
+    array
+        .retrieve_array_subset::<Vec<T>>(&array.subset_all())
+        .expect("failed to read array")
+}
+
+#[test]
+fn decodes_into_multi_chunk_output() {
+    let raw = first_message();
+    let projector = Message::from_data(&raw, 0)
+        .unwrap()
+        .latlng_projector()
+        .unwrap();
+    let data = Message::from_data(&raw, 0).unwrap().data().unwrap();
+    let shape = [GEAVG_SHAPE.0, GEAVG_SHAPE.1];
+
+    for configuration in [
+        serde_json::json!({}),
+        serde_json::json!({"adjust_longitude_range": true, "north_up": true}),
+    ] {
+        let adjust = configuration.get("adjust_longitude_range").is_some();
+        let expected = projector.adjust_data(data.clone(), adjust, adjust);
+
+        let f64s: Vec<f64> =
+            decode_stacked(configuration.clone(), &shape, "float64", raw.clone(), 2);
+        assert_eq!(f64s.len(), 2 * expected.len());
+        for (d, e) in f64s.iter().zip(expected.iter().cycle()) {
+            assert!(d == e || (d.is_nan() && e.is_nan()));
+        }
+
+        let f32s: Vec<f32> = decode_stacked(configuration, &shape, "float32", raw.clone(), 2);
+        assert_eq!(f32s.len(), 2 * expected.len());
+        for (d, e) in f32s.iter().zip(expected.iter().cycle()) {
+            let e = *e as f32;
+            assert!(*d == e || (d.is_nan() && e.is_nan()));
+        }
+    }
+}
