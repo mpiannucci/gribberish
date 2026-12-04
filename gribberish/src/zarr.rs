@@ -24,9 +24,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zarrs::array::codec::api::{
-    ArrayBytes, ArrayBytesRaw, ArrayCodecTraits, ArrayToBytesCodecTraits, BytesRepresentation,
-    Codec, CodecError, CodecMetadataOptions, CodecOptions, CodecPluginV3, CodecTraits,
-    CodecTraitsV3, PartialDecoderCapability, PartialEncoderCapability, RecommendedConcurrency,
+    ArrayBytes, ArrayBytesDecodeIntoTarget, ArrayBytesRaw, ArrayCodecTraits,
+    ArrayToBytesCodecTraits, BytesRepresentation, Codec, CodecError, CodecMetadataOptions,
+    CodecOptions, CodecPluginV3, CodecTraits, CodecTraitsV3, PartialDecoderCapability,
+    PartialEncoderCapability, RecommendedConcurrency,
 };
 use zarrs::array::data_type::{Float32DataType, Float64DataType};
 use zarrs::array::{DataType, FillValue};
@@ -127,6 +128,53 @@ impl GribberishCodec {
             }
         }
     }
+
+    /// Decode the message in `bytes` and check it fills a chunk of `shape`.
+    fn decode_chunk_values(
+        &self,
+        bytes: &[u8],
+        shape: &[NonZeroU64],
+    ) -> Result<Vec<f64>, CodecError> {
+        let values = self.decode_values(bytes)?;
+
+        let num_elements: u64 = shape.iter().map(|d| d.get()).product();
+        if values.len() as u64 != num_elements {
+            return Err(CodecError::Other(format!(
+                "GRIB message decoded to {} values, but the chunk shape {:?} holds {num_elements}",
+                values.len(),
+                shape
+            )));
+        }
+        Ok(values)
+    }
+}
+
+/// The native-endian bytes of `values` as `data_type`, reusing their buffer.
+fn output_bytes<'a>(values: &'a mut [f64], data_type: &DataType) -> Result<&'a [u8], CodecError> {
+    if data_type.is::<Float64DataType>() {
+        Ok(bytemuck::cast_slice(values))
+    } else if data_type.is::<Float32DataType>() {
+        Ok(narrow_to_f32_in_place(values))
+    } else {
+        Err(CodecError::Other(format!(
+            "the gribberish codec only decodes to float32 or float64, not {data_type}"
+        )))
+    }
+}
+
+/// Convert decoded `values` to native-endian `float32` in their own buffer and
+/// return the converted bytes, which fill its first half. Reuses the `f64`
+/// allocation so a `float32` decode needs no second buffer.
+fn narrow_to_f32_in_place(values: &mut [f64]) -> &[u8] {
+    let n = values.len();
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(values);
+    // Value `i`'s f32 lands at bytes [4i, 4i + 4), which only overlaps f64
+    // values at index <= i: those are already read when moving front to back.
+    for i in 0..n {
+        let v = f64::from_ne_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap());
+        bytes[4 * i..4 * i + 4].copy_from_slice(&(v as f32).to_ne_bytes());
+    }
+    &bytes[..4 * n]
 }
 
 impl CodecTraitsV3 for GribberishCodec {
@@ -209,31 +257,32 @@ impl ArrayToBytesCodecTraits for GribberishCodec {
         _fill_value: &FillValue,
         _options: &CodecOptions,
     ) -> Result<ArrayBytes<'a>, CodecError> {
-        let values = self.decode_values(&bytes)?;
-
-        let num_elements: u64 = shape.iter().map(|d| d.get()).product();
-        if values.len() as u64 != num_elements {
-            return Err(CodecError::Other(format!(
-                "GRIB message decoded to {} values, but the chunk shape {:?} holds {num_elements}",
-                values.len(),
-                shape
-            )));
-        }
-
-        // Decoded array bytes are native-endian.
-        let bytes: Vec<u8> = if data_type.is::<Float64DataType>() {
-            values.iter().flat_map(|v| v.to_ne_bytes()).collect()
-        } else if data_type.is::<Float32DataType>() {
-            values
-                .iter()
-                .flat_map(|v| (*v as f32).to_ne_bytes())
-                .collect()
-        } else {
-            return Err(CodecError::Other(format!(
-                "the gribberish codec only decodes to float32 or float64, not {data_type}"
-            )));
-        };
-
+        let mut values = self.decode_chunk_values(&bytes, shape)?;
+        // `ArrayBytes` must own its bytes, so this is one exact-size copy;
+        // `decode_into` avoids it.
+        let bytes = output_bytes(&mut values, data_type)?.to_vec();
         Ok(ArrayBytes::from(Cow::Owned(bytes)))
+    }
+
+    /// Decode straight from the decoded values into the caller's output, without
+    /// building an intermediate byte buffer as the default `decode` + copy does.
+    /// `zarrs` calls this when the chain has no array-to-array codecs.
+    fn decode_into(
+        &self,
+        bytes: ArrayBytesRaw<'_>,
+        shape: &[NonZeroU64],
+        data_type: &DataType,
+        _fill_value: &FillValue,
+        output_target: ArrayBytesDecodeIntoTarget<'_>,
+        _options: &CodecOptions,
+    ) -> Result<(), CodecError> {
+        let ArrayBytesDecodeIntoTarget::Fixed(output) = output_target else {
+            return Err(CodecError::Other(
+                "the gribberish codec only decodes to fixed-size float data".to_string(),
+            ));
+        };
+        let mut values = self.decode_chunk_values(&bytes, shape)?;
+        output.copy_from_slice(output_bytes(&mut values, data_type)?)?;
+        Ok(())
     }
 }

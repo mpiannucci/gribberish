@@ -803,16 +803,16 @@ impl InternalState {
     }
 }
 
-fn read_u32_from_bytes(bytes: &[u8], bytes_per_sample: usize) -> Vec<f32> {
+fn bytes_to_sample_values(bytes: &[u8], bytes_per_sample: usize) -> Vec<f64> {
     if bytes_per_sample == 0 || bytes_per_sample > 4 {
         return Vec::new();
     }
 
     match bytes_per_sample {
-        1 => bytes.iter().map(|&b| b as f32).collect(),
+        1 => bytes.iter().map(|&b| b as f64).collect(),
         2 => bytes
             .chunks_exact(2)
-            .map(|chunk| u16::from_ne_bytes(chunk.try_into().unwrap()) as f32)
+            .map(|chunk| u16::from_ne_bytes(chunk.try_into().unwrap()) as f64)
             .collect(),
         3 => bytes
             .chunks_exact(3)
@@ -820,12 +820,12 @@ fn read_u32_from_bytes(bytes: &[u8], bytes_per_sample: usize) -> Vec<f32> {
                 // Pad the 3-byte chunk to 4 bytes for u32 conversion
                 let mut buf = [0u8; 4];
                 buf[..3].copy_from_slice(chunk);
-                u32::from_le_bytes(buf) as f32
+                u32::from_le_bytes(buf) as f64
             })
             .collect(),
         4 => bytes
             .chunks_exact(4)
-            .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()) as f32)
+            .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()) as f64)
             .collect(),
         _ => Vec::new(),
     }
@@ -868,7 +868,7 @@ pub fn extract_ccsds_data(
     avail_out: usize,
     reference_sample_interval: u16,
     bits_per_sample: usize,
-) -> Result<Vec<f32>, GribberishError> {
+) -> Result<Vec<f64>, GribberishError> {
     let encoded_bytes_per_sample: usize = bits_per_sample.div_ceil(8);
 
     let flags = modify_aec_flags(Flags::from_bits_truncate(compression_options_mask));
@@ -922,9 +922,10 @@ pub fn extract_ccsds_data(
 
     // Flush remaining data
     state.flush_kind();
-    let decompressed_data: Vec<f32> =
-        read_u32_from_bytes(state.next_out.as_slice(), state.bytes_per_sample);
-    Ok(decompressed_data)
+    Ok(bytes_to_sample_values(
+        state.next_out.as_slice(),
+        state.bytes_per_sample,
+    ))
 }
 
 #[cfg(test)]
@@ -958,6 +959,6 @@ mod tests {
 
         let decoded = extract_ccsds_data(compressed, 8, 0, samples.len() * 3, 1, 24).unwrap();
 
-        assert_eq!(decoded, samples.map(|sample| sample as f32),);
+        assert_eq!(decoded, samples.map(|sample| sample as f64));
     }
 }

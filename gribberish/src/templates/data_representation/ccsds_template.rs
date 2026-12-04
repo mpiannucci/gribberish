@@ -6,7 +6,7 @@ use crate::utils::read_f32_from_bytes;
 use crate::{
     error::GribberishError,
     templates::template::{Template, TemplateType},
-    utils::{iter::ScaleGribValueIterator, read_u16_from_bytes, read_u32_from_bytes},
+    utils::{iter::scale_values_in_place, read_u16_from_bytes, read_u32_from_bytes},
 };
 
 #[cfg(feature = "libaec")]
@@ -110,28 +110,23 @@ impl DataRepresentationTemplate<f64> for CCSDSDataRepresentationTemplate {
         let nbytes_per_sample: usize = bits_per_val.div_ceil(8);
 
         let size = self.data_point_count() * nbytes_per_sample;
-        let outputwr = extract_ccsds_data(
+        let mut values = extract_ccsds_data(
             bytes,
             self.block_size(),
             self.ccsds_compression_options_mask(),
             size,
             self.reference_sample_interval(),
             bits_per_val,
-        );
+        )?;
 
-        match outputwr {
-            Ok(output_value) => {
-                // Ok(output_value)
-                Ok(output_value
-                    .into_iter()
-                    .scale_value_by(
-                        self.binary_scale_factor(),
-                        self.decimal_scale_factor(),
-                        self.reference_value(),
-                    )
-                    .collect())
-            }
-            Err(e) => Err(e),
-        }
+        // The decoder returns raw samples as f64 (exact up to 32 bits), so scale
+        // them in place rather than into a second buffer.
+        scale_values_in_place(
+            &mut values,
+            self.binary_scale_factor(),
+            self.decimal_scale_factor(),
+            self.reference_value(),
+        );
+        Ok(values)
     }
 }

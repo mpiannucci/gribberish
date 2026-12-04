@@ -23,22 +23,26 @@ impl<'a> BitmapSection<'a> {
     }
 
     pub fn map_data(&self, unmapped_data: Vec<f64>) -> Vec<f64> {
-        let mut nan_count: usize = 0;
-
         let bitmask = self.raw_bitmap_data().view_bits::<Msb0>();
-        if unmapped_data.len() < bitmask.count_ones() {
+        let defined = bitmask.count_ones();
+        if unmapped_data.len() < defined {
             return vec![f64::NAN; bitmask.len()];
         }
-        let mut data = Vec::new();
-        data.resize(bitmask.len(), 0.0);
 
-        for (i, mask) in bitmask.iter().enumerate() {
-            data[i] = match *mask {
-                true => unmapped_data[i - nan_count],
-                _ => {
-                    nan_count += 1;
-                    f64::NAN
-                }
+        // Grow to exactly the grid size (plain `resize` may double capacity),
+        // then spread the packed values out in place, back to front. Point `i`
+        // takes packed value `src`, the number of set bits before it, so
+        // `src <= i` and that slot has not been overwritten yet.
+        let mut data = unmapped_data;
+        data.reserve_exact(bitmask.len().saturating_sub(data.len()));
+        data.resize(bitmask.len(), 0.0);
+        let mut src = defined;
+        for (i, mask) in bitmask.iter().enumerate().rev() {
+            data[i] = if *mask {
+                src -= 1;
+                data[src]
+            } else {
+                f64::NAN
             };
         }
 

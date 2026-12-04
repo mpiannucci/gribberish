@@ -182,17 +182,15 @@ impl LatLngProjection {
     /// longitude fastest), rolling its columns so it stays aligned with the
     /// wrapped longitude coordinates. A no-op when `adjust` is false or the grid
     /// is not eligible.
-    pub fn adjust_data_longitude(&self, data: Vec<f64>, adjust: bool) -> Vec<f64> {
+    pub fn adjust_data_longitude(&self, mut data: Vec<f64>, adjust: bool) -> Vec<f64> {
         if !adjust {
             return data;
         }
-        match (self, self.longitude_wrap_roll()) {
-            (LatLngProjection::PlateCaree(_), Some(roll)) => {
-                let (ny, nx) = self.dims();
-                rotate_rows_left(&data, ny, nx, roll)
-            }
-            _ => data,
+        if let (LatLngProjection::PlateCaree(_), Some(roll)) = (self, self.longitude_wrap_roll()) {
+            let (ny, nx) = self.dims();
+            rotate_rows_left(&mut data, ny, nx, roll);
         }
+        data
     }
 
     /// Reorder a decoded row-major `ny × nx` data buffer so the northern-most
@@ -478,21 +476,17 @@ fn rotate_left(values: &[f64], roll: usize) -> Vec<f64> {
 
 /// Rotate each row of a row-major `ny × nx` buffer left by `roll` columns. Used
 /// to apply a longitude wrap to decoded data so it stays aligned with the
-/// wrapped longitude coordinates. Returns the input unchanged if `roll` is a
-/// no-op or the dimensions don't match the buffer length.
-fn rotate_rows_left(data: &[f64], ny: usize, nx: usize, roll: usize) -> Vec<f64> {
+/// wrapped longitude coordinates. Rotates in place, so it needs no second
+/// buffer. Leaves the buffer unchanged if `roll` is a no-op or the dimensions
+/// don't match its length.
+fn rotate_rows_left(data: &mut [f64], ny: usize, nx: usize, roll: usize) {
     if nx == 0 || roll.is_multiple_of(nx) || ny * nx != data.len() {
-        return data.to_vec();
+        return;
     }
     let roll = roll % nx;
-    let mut out = vec![0.0; data.len()];
-    for r in 0..ny {
-        let row = &data[r * nx..(r + 1) * nx];
-        for c in 0..nx {
-            out[r * nx + c] = row[(c + roll) % nx];
-        }
+    for row in data.chunks_exact_mut(nx) {
+        row.rotate_left(roll);
     }
-    out
 }
 
 /// Reverse the row order of a row-major `ny × nx` buffer in place, leaving the
@@ -703,15 +697,24 @@ mod tests {
     fn test_rotate_rows_left() {
         // 2 rows x 4 cols, roll left by 1.
         let data = vec![0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0];
-        let rolled = super::rotate_rows_left(&data, 2, 4, 1);
-        assert_eq!(rolled, vec![1.0, 2.0, 3.0, 0.0, 11.0, 12.0, 13.0, 10.0]);
+        let rotated = |ny, nx, roll| {
+            let mut out = data.clone();
+            super::rotate_rows_left(&mut out, ny, nx, roll);
+            out
+        };
+        assert_eq!(
+            rotated(2, 4, 1),
+            vec![1.0, 2.0, 3.0, 0.0, 11.0, 12.0, 13.0, 10.0]
+        );
+        // A roll larger than a row wraps around.
+        assert_eq!(rotated(2, 4, 5), rotated(2, 4, 1));
 
         // roll == 0 and roll == nx are no-ops.
-        assert_eq!(super::rotate_rows_left(&data, 2, 4, 0), data);
-        assert_eq!(super::rotate_rows_left(&data, 2, 4, 4), data);
+        assert_eq!(rotated(2, 4, 0), data);
+        assert_eq!(rotated(2, 4, 4), data);
 
-        // Mismatched dimensions return the input unchanged.
-        assert_eq!(super::rotate_rows_left(&data, 3, 4, 1), data);
+        // Mismatched dimensions leave the buffer unchanged.
+        assert_eq!(rotated(3, 4, 1), data);
     }
 
     #[test]

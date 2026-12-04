@@ -191,7 +191,7 @@ impl DataRepresentationTemplate<f64> for ComplexPackingDataRepresentationTemplat
                 || (has_secondary_missing && field_bits != 0 && value == all_ones - 1)
         };
 
-        let values = izip!(group_references, group_widths, group_lengths)
+        let scaled = izip!(group_references, group_widths, group_lengths)
             .flat_map(|(reference, width, length)| {
                 let n_bits = (width * length) as usize;
                 let group_values = (0..length).map(move |i| {
@@ -223,9 +223,14 @@ impl DataRepresentationTemplate<f64> for ComplexPackingDataRepresentationTemplat
                 self.binary_scale_factor(),
                 self.decimal_scale_factor(),
                 self.reference_value(),
-            )
-            .collect();
+            );
 
+        // `flat_map` can't report its length, so size the output from the header
+        // to avoid growing it by doubling. A bad count just skips the reservation.
+        let count = DataRepresentationSection::from_data(&self.data).data_point_count();
+        let mut values = Vec::new();
+        let _ = values.try_reserve_exact(count);
+        values.extend(scaled);
         Ok(values)
     }
 }

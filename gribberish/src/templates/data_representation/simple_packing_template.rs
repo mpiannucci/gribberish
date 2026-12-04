@@ -85,21 +85,10 @@ impl DataRepresentationTemplate<f64> for SimplePackingDataRepresentationTemplate
             return Ok(vec![self.reference_value() as f64; count]);
         }
 
-        let values = (0..bits.len())
-            .step_by(bits_per_val)
-            .filter_map(|i| {
-                let mut i_end_index = i + bits_per_val;
-                if i_end_index > bits.len() {
-                    i_end_index = bits.len();
-                }
-
-                let relevent_bits = &bits[i..i_end_index];
-                if relevent_bits.is_empty() {
-                    None
-                } else {
-                    Some(relevent_bits.load_be::<u32>())
-                }
-            })
+        // `chunks` reports an exact length, so `collect` allocates once.
+        let values = bits
+            .chunks(bits_per_val)
+            .map(|value_bits| value_bits.load_be::<u32>())
             .scale_value_by(
                 self.binary_scale_factor(),
                 self.decimal_scale_factor(),

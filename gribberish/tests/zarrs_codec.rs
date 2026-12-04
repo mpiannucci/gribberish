@@ -24,14 +24,15 @@ fn first_message() -> Vec<u8> {
     data[..len].to_vec()
 }
 
-/// Write a single-chunk array using the gribberish codec, store `chunk` as its
-/// only chunk, and read it back through zarrs.
-fn decode<T: zarrs::array::ElementOwned>(
+/// Write an array of `shape` using the gribberish codec, chunked by
+/// `chunk_shape` along the first axis only, and store `chunk` as every chunk.
+fn open_array(
     configuration: serde_json::Value,
     shape: &[usize],
+    chunk_shape: &[usize],
     data_type: &str,
     chunk: Vec<u8>,
-) -> Result<Vec<T>, zarrs::array::ArrayError> {
+) -> Array<MemoryStore> {
     let store = Arc::new(MemoryStore::new());
     let fill_value = if data_type.starts_with("float") {
         serde_json::json!("NaN")
@@ -43,7 +44,7 @@ fn decode<T: zarrs::array::ElementOwned>(
         "node_type": "array",
         "shape": shape,
         "data_type": data_type,
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": shape}},
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunk_shape}},
         "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
         "fill_value": fill_value,
         "codecs": [{"name": "gribberish", "configuration": configuration}],
@@ -54,13 +55,32 @@ fn decode<T: zarrs::array::ElementOwned>(
             serde_json::to_vec(&metadata).unwrap().into(),
         )
         .unwrap();
-    let chunk_key = format!("arr/c/{}", vec!["0"; shape.len()].join("/"));
-    store
-        .set(&StoreKey::new(chunk_key).unwrap(), chunk.into())
-        .unwrap();
+    let rest = "/0".repeat(shape.len() - 1);
+    for i in 0..shape[0] / chunk_shape[0] {
+        store
+            .set(
+                &StoreKey::new(format!("arr/c/{i}{rest}")).unwrap(),
+                chunk.clone().into(),
+            )
+            .unwrap();
+    }
 
-    let array = Array::open(store, "/arr").expect("failed to open array");
-    array.retrieve_chunk::<Vec<T>>(&vec![0; shape.len()])
+    Array::open(store, "/arr").expect("failed to open array")
+}
+
+/// Write a single-chunk array holding `chunk` and read it back through zarrs.
+fn decode<T: zarrs::array::ElementOwned>(
+    configuration: serde_json::Value,
+    shape: &[usize],
+    data_type: &str,
+    chunk: Vec<u8>,
+) -> Result<Vec<T>, zarrs::array::ArrayError> {
+    open_array(configuration, shape, shape, data_type, chunk).retrieve_chunk::<Vec<T>>(&vec![
+        0;
+        shape
+            .len(
+            )
+    ])
 }
 
 #[test]
@@ -182,4 +202,54 @@ fn unsupported_data_type_is_an_error() {
         first_message(),
     );
     assert!(result.is_err());
+}
+
+/// Read `copies` stacked chunks holding `chunk` back as one array. Reading
+/// more than one chunk makes zarrs decode each one with `decode_into`.
+fn decode_stacked<T: zarrs::array::ElementOwned>(
+    configuration: serde_json::Value,
+    chunk_shape: &[usize],
+    data_type: &str,
+    chunk: Vec<u8>,
+    copies: usize,
+) -> Vec<T> {
+    let chunk_shape = [&[1], chunk_shape].concat();
+    let shape = [&[copies], &chunk_shape[1..]].concat();
+    let array = open_array(configuration, &shape, &chunk_shape, data_type, chunk);
+    array
+        .retrieve_array_subset::<Vec<T>>(&array.subset_all())
+        .expect("failed to read array")
+}
+
+#[test]
+fn decodes_into_multi_chunk_output() {
+    let raw = first_message();
+    let projector = Message::from_data(&raw, 0)
+        .unwrap()
+        .latlng_projector()
+        .unwrap();
+    let data = Message::from_data(&raw, 0).unwrap().data().unwrap();
+    let shape = [GEAVG_SHAPE.0, GEAVG_SHAPE.1];
+
+    for configuration in [
+        serde_json::json!({}),
+        serde_json::json!({"adjust_longitude_range": true, "north_up": true}),
+    ] {
+        let adjust = configuration.get("adjust_longitude_range").is_some();
+        let expected = projector.adjust_data(data.clone(), adjust, adjust);
+
+        let f64s: Vec<f64> =
+            decode_stacked(configuration.clone(), &shape, "float64", raw.clone(), 2);
+        assert_eq!(f64s.len(), 2 * expected.len());
+        for (d, e) in f64s.iter().zip(expected.iter().cycle()) {
+            assert!(d == e || (d.is_nan() && e.is_nan()));
+        }
+
+        let f32s: Vec<f32> = decode_stacked(configuration, &shape, "float32", raw.clone(), 2);
+        assert_eq!(f32s.len(), 2 * expected.len());
+        for (d, e) in f32s.iter().zip(expected.iter().cycle()) {
+            let e = *e as f32;
+            assert!(*d == e || (d.is_nan() && e.is_nan()));
+        }
+    }
 }
