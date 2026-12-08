@@ -1,4 +1,4 @@
-import { decodeZarrChunk } from '@mattnucc/gribberish-wasm32-wasi'
+import { decodeZarrChunk } from './browser.mjs'
 import codec from './zarr-codec.cjs'
 
 export const { GribberishCodec, registerGribberishCodec } = codec.createGribberishCodec(decodeZarrChunk)

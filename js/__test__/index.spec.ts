@@ -4,7 +4,9 @@ import { join, dirname } from 'node:path'
 
 import test from 'ava'
 
-import {
+import { binding } from './binding'
+
+const {
   adjustLatitudeValues,
   adjustLongitudeValues,
   GribMessage,
@@ -12,7 +14,7 @@ import {
   GribMessageMetadataFactory,
   parseGribIndex,
   parseMessagesFromBuffer,
-} from '../index'
+} = binding
 
 const DATA_DIR = join(dirname(fileURLToPath(import.meta.url)), '../../test-data')
 

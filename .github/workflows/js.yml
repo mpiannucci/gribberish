@@ -84,13 +84,6 @@ jobs:
           - host: macos-latest
             target: aarch64-apple-darwin
             build: yarn build --target aarch64-apple-darwin
-          - host: ubuntu-latest
-            target: wasm32-wasip1-threads
-            build: yarn build --target wasm32-wasip1-threads
-            # Rust 1.100 links crt1-reactor.o itself, and napi-build 2.3 links it
-            # again (duplicate `_initialize`). The napi-build fix needs emnapi v2,
-            # still in beta, so stay on 1.99 until that ships.
-            toolchain: '1.99'
     name: stable - ${{ matrix.settings.target }} - node@24
     runs-on: ${{ matrix.settings.host }}
     defaults:
@@ -107,7 +100,6 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ matrix.settings.toolchain || 'stable' }}
           targets: ${{ matrix.settings.target }}
       - name: Cache cargo
         uses: actions/cache@v4
@@ -131,7 +123,59 @@ jobs:
           name: bindings-${{ matrix.settings.target }}
           path: |
             js/${{ env.APP_NAME }}.*.node
-            js/${{ env.APP_NAME }}.*.wasm
+          if-no-files-found: error
+
+  # The browser build: wasm32-unknown-unknown via wasm-bindgen (napi-rs only
+  # supports wasm32-wasip1-threads, which needs SharedArrayBuffer in browsers).
+  build-wasm:
+    name: stable - wasm32-unknown-unknown - node@24
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: yarn
+          cache-dependency-path: js/yarn.lock
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: wasm32-unknown-unknown-cargo-ubuntu-latest
+      # The CLI must match the wasm-bindgen crate version in Cargo.lock.
+      - name: Resolve wasm-bindgen version
+        id: wasm-bindgen
+        run: echo "version=$(cargo pkgid wasm-bindgen | sed 's/.*@//')" >> "$GITHUB_OUTPUT"
+      - name: Install wasm-bindgen CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+      - name: Install dependencies
+        run: yarn install
+      - name: Clippy
+        run: cargo clippy --target wasm32-unknown-unknown
+      - name: Build
+        run: yarn build:wasm
+      - name: Test browser build
+        run: yarn test:wasm
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-wasm
+          path: js/wasm/
           if-no-files-found: error
 
   test-macOS-windows-binding:
@@ -225,39 +269,6 @@ jobs:
           options: '-v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }}/js'
           args: yarn test
 
-  test-wasi:
-    name: Test WASI target
-    needs:
-      - build
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: js
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: yarn
-          cache-dependency-path: js/yarn.lock
-      - name: Install dependencies
-        run: |
-          yarn config set supportedArchitectures.cpu "wasm32"
-          yarn install
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: bindings-wasm32-wasip1-threads
-          path: js
-      - name: List packages
-        run: ls -R .
-        shell: bash
-      - name: Test bindings
-        run: yarn test
-        env:
-          NAPI_RS_FORCE_WASI: 'true'
-
   publish:
     name: Publish
     runs-on: ubuntu-latest
@@ -268,7 +279,7 @@ jobs:
       - lint
       - test-macOS-windows-binding
       - test-linux-binding
-      - test-wasi
+      - build-wasm
     defaults:
       run:
         working-directory: js
@@ -284,14 +295,20 @@ jobs:
         run: yarn install
       - name: Create npm dirs
         run: yarn napi create-npm-dirs
-      - name: Download all artifacts
+      - name: Download native artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: bindings-*
           path: js/artifacts
       - name: Move artifacts
         run: yarn artifacts
+      - name: Download browser wasm
+        uses: actions/download-artifact@v4
+        with:
+          name: browser-wasm
+          path: js/wasm
       - name: List packages
-        run: ls -R ./npm
+        run: ls -R ./npm ./wasm
         shell: bash
       - name: Publish
         run: |

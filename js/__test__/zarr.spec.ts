@@ -5,8 +5,10 @@ import { join, dirname } from 'node:path'
 import test from 'ava'
 import * as zarr from 'zarrita'
 
-import { GribMessage } from '../index'
-import { GribberishCodec, registerGribberishCodec } from '../zarr'
+import { binding, zarrCodec } from './binding'
+
+const { GribMessage } = binding
+const { GribberishCodec, registerGribberishCodec } = zarrCodec
 
 const DATA_DIR = join(dirname(fileURLToPath(import.meta.url)), '../../test-data')
 

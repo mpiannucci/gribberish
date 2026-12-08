@@ -128,3 +128,5 @@ Cargo.lock
 !.yarn/sdks
 !.yarn/versions
 /npm
+# wasm-bindgen output (yarn build:wasm)
+/wasm

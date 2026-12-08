@@ -698,9 +698,11 @@ version = "1.11.1"
 dependencies = [
  "chrono",
  "gribberish",
+ "js-sys",
  "napi",
  "napi-build",
  "napi-derive",
+ "wasm-bindgen",
 ]
 
 [[package]]
