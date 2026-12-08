@@ -5,7 +5,7 @@ __metadata:
   version: 8
   cacheKey: 10c0
 
-"@emnapi/core@npm:^1.11.2, @emnapi/core@npm:^1.5.0":
+"@emnapi/core@npm:^1.5.0":
   version: 1.11.2
   resolution: "@emnapi/core@npm:1.11.2"
   dependencies:
@@ -15,7 +15,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@emnapi/runtime@npm:^1.11.2, @emnapi/runtime@npm:^1.5.0":
+"@emnapi/runtime@npm:^1.5.0":
   version: 1.11.2
   resolution: "@emnapi/runtime@npm:1.11.2"
   dependencies:
@@ -304,12 +304,9 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@mattnucc/gribberish@workspace:."
   dependencies:
-    "@emnapi/core": "npm:^1.11.2"
-    "@emnapi/runtime": "npm:^1.11.2"
     "@napi-rs/cli": "npm:^3.7.2"
     "@oxc-node/core": "npm:^0.0.35"
     "@taplo/cli": "npm:^0.7.0"
-    "@tybys/wasm-util": "npm:^0.10.0"
     ava: "npm:^7.0.0"
     chalk: "npm:^5.6.2"
     husky: "npm:^9.1.7"

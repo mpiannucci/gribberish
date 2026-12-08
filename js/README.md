@@ -2,7 +2,7 @@
 
 ![CI](https://github.com/mpiannucci/gribberish/actions/workflows/js.yml/badge.svg)
 
-Node.js bindings for [gribberish](https://crates.io/crates/gribberish), a Rust GRIB2 reader.
+Node.js and browser bindings for [gribberish](https://crates.io/crates/gribberish), a Rust GRIB2 reader.
 
 This package is a **reader only**. Loading GRIB2 bytes from local files, object stores, or network sources is intentionally left to your application.
 
@@ -80,7 +80,7 @@ arrays whose chunks are raw GRIB messages, like the virtual stores written by
 the gribberish VirtualiZarr parser. It reads the same `"gribberish"` codec
 metadata as the Python `gribberish.zarr.GribberishCodec` and the Rust `zarrs`
 codec (`var`, `adjust_longitude_range`, `north_up`) and decodes to `float32` or
-`float64`.
+`float64`. It works in Node and in the browser.
 
 ```ts
 import * as zarr from 'zarrita'
@@ -94,37 +94,84 @@ const field = await zarr.get(tmp, [0, null, null])
 ```
 
 zarrita is not a dependency of this package; pass in the registry of the copy
-you use. The codec only decodes, so writing to these arrays fails.
+you use. The codec only decodes, so writing to these arrays fails. Like
+zarrita, this entry point is an ES module (`require` it only on Node versions
+that support `require()` of ES modules).
 
-## WebAssembly targets
+### In the browser
 
-WebAssembly packages are optional, so install with a wasm target selector instead of adding the package explicitly.
+The browser codec is plain ES modules plus a WebAssembly file, so it works with
+a bundler or straight from a CDN, with no build step:
 
-- npm (v10.2+):
+```html
+<script type="module">
+  import * as zarr from 'https://cdn.jsdelivr.net/npm/zarrita/+esm'
+  import { registerGribberishCodec } from 'https://cdn.jsdelivr.net/npm/@mattnucc/gribberish/zarr.browser.mjs'
 
-```bash
-npm install --cpu=wasm32 @mattnucc/gribberish
+  registerGribberishCodec(zarr.registry)
+  // ...open and read arrays as above
+</script>
 ```
 
-- yarn v4:
+(Pin a version, `@mattnucc/gribberish@<version>`, for anything long-lived.)
 
-```yaml
-# .yarnrc.yml
-supportedArchitectures:
-  cpu:
-    - current
-    - wasm32
+Importing the codec loads nothing. The WebAssembly module (about 600 KB, 220 KB
+gzipped) is fetched once, the first time zarrita opens an array that uses the
+codec. It's fetched from next to the codec's JavaScript unless you pass
+`wasmUrl`, which you'll need if your bundler doesn't copy the `.wasm` file. The
+file is exported as `@mattnucc/gribberish/wasm/gribberish_bg.wasm`; with Vite:
+
+```ts
+import wasmUrl from '@mattnucc/gribberish/wasm/gribberish_bg.wasm?url'
+
+registerGribberishCodec(zarr.registry, { wasmUrl })
 ```
 
-Then run `yarn install`.
+To call `GribberishCodec#decode` yourself rather than through zarrita, first
+`await loadGribberishCodec()`.
 
-In Node, set `NAPI_RS_FORCE_WASI=true` (or `NAPI_RS_FORCE_WASI=error`) if you want to force the WASM runtime path.
+## Browser (WebAssembly)
+
+In the browser, `@mattnucc/gribberish` and `@mattnucc/gribberish/zarr` resolve
+(through the `browser` export condition) to a WebAssembly build compiled for
+`wasm32-unknown-unknown` with wasm-bindgen. It ships inside this package, so
+there is nothing extra to install, and it exposes the same API and types as the
+Node addon. It uses no threads, workers or `SharedArrayBuffer`, so pages don't
+need cross-origin isolation (COOP/COEP) headers.
+
+```ts
+import { GribMessage } from '@mattnucc/gribberish'
+
+const bytes = new Uint8Array(await (await fetch('/hrrr.grib2')).arrayBuffer())
+const msg = GribMessage.parseFromBuffer(bytes, 0)
+```
+
+Unlike the codec, the main entry point loads the WebAssembly module when it's
+imported (with a top-level `await`), so its API can stay synchronous, as in
+Node. It locates the `.wasm` with `new URL(..., import.meta.url)`, which most
+bundlers (Vite, webpack 5, Rollup) handle by copying the file into your build.
+With Vite, exclude the package from dependency pre-bundling so that URL still
+points at the `.wasm` during development:
+
+```ts
+// vite.config.ts
+export default { optimizeDeps: { exclude: ['@mattnucc/gribberish'] } }
+```
+
+JPEG 2000-packed messages (data representation template 5.40) can't be decoded
+in the browser build, because the decoder (OpenJPEG) is a C library:
+`parseMessagesFromBuffer` skips them and the other readers throw.
 
 ## Build and test
 
 - `yarn install`
-- `yarn build`
-- `yarn test`
+- `yarn build` builds the Node addon for the current platform
+- `yarn build:wasm` builds the browser module into `wasm/` (needs
+  `rustup target add wasm32-unknown-unknown` and a `wasm-bindgen` CLI matching
+  the `wasm-bindgen` version in `Cargo.lock`:
+  `cargo install wasm-bindgen-cli --version <version>`)
+- `yarn test` tests the Node addon; `yarn test:wasm` runs the same tests
+  against the browser module
 
 ## Requirements
 

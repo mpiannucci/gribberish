@@ -8,19 +8,20 @@
     "url": "git+https://github.com/mpiannucci/gribberish.git"
   },
   "license": "MIT",
-  "browser": "browser.js",
+  "browser": "browser.mjs",
   "types": "index.d.ts",
   "exports": {
     ".": {
       "types": "./index.d.ts",
-      "browser": "./browser.js",
+      "browser": "./browser.mjs",
       "default": "./index.js"
     },
     "./zarr": {
-      "types": "./zarr.d.ts",
-      "browser": "./zarr.browser.js",
-      "default": "./zarr.js"
+      "types": "./zarr.d.mts",
+      "browser": "./zarr.browser.mjs",
+      "default": "./zarr.mjs"
     },
+    "./wasm/gribberish_bg.wasm": "./wasm/gribberish_bg.wasm",
     "./package.json": "./package.json"
   },
   "keywords": [
@@ -34,11 +35,15 @@
   "files": [
     "index.d.ts",
     "index.js",
-    "browser.js",
-    "zarr.d.ts",
-    "zarr.js",
-    "zarr.browser.js",
-    "zarr-codec.cjs"
+    "browser.mjs",
+    "wasm.mjs",
+    "zarr.d.mts",
+    "zarr.mjs",
+    "zarr.browser.mjs",
+    "zarr-codec.mjs",
+    "wasm/gribberish.js",
+    "wasm/gribberish_bg.wasm",
+    "wasm/package.json"
   ],
   "napi": {
     "binaryName": "gribberish-js",
@@ -46,8 +51,7 @@
       "x86_64-pc-windows-msvc",
       "x86_64-apple-darwin",
       "x86_64-unknown-linux-gnu",
-      "aarch64-apple-darwin",
-      "wasm32-wasip1-threads"
+      "aarch64-apple-darwin"
     ]
   },
   "engines": {
@@ -62,6 +66,7 @@
     "bench": "node --import @oxc-node/core/register benchmark/bench.ts",
     "build": "napi build --platform --release",
     "build:debug": "napi build --platform",
+    "build:wasm": "node scripts/build-wasm.mjs",
     "format": "run-p format:prettier format:rs format:toml",
     "format:prettier": "prettier . -w",
     "format:toml": "taplo format",
@@ -69,17 +74,15 @@
     "lint": "oxlint .",
     "prepublishOnly": "napi prepublish -t npm --no-gh-release",
     "test": "ava",
+    "test:wasm": "GRIBBERISH_TEST_WASM=1 ava",
     "preversion": "napi build --platform && git add .",
     "version": "napi version",
     "prepare": "husky"
   },
   "devDependencies": {
-    "@emnapi/core": "^1.11.2",
-    "@emnapi/runtime": "^1.11.2",
     "@napi-rs/cli": "^3.7.2",
     "@oxc-node/core": "^0.0.35",
     "@taplo/cli": "^0.7.0",
-    "@tybys/wasm-util": "^0.10.0",
     "ava": "^7.0.0",
     "chalk": "^5.6.2",
     "husky": "^9.1.7",

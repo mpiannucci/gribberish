@@ -1,5 +1,7 @@
-// Shared implementation of the `gribberish` Zarr codec. `zarr.js` (Node) and
-// `zarr.browser.js` (WebAssembly) bind it to their native `decodeZarrChunk`.
+// Shared implementation of the `gribberish` Zarr codec. `zarr.mjs` (Node) binds
+// it to the native addon's `decodeZarrChunk`, which is ready immediately;
+// `zarr.browser.mjs` binds it to the WebAssembly module's, which is loaded the
+// first time an array using the codec is opened.
 
 const CONFIG_KEYS = new Set(['var', 'adjust_longitude_range', 'north_up'])
 
@@ -13,7 +15,17 @@ function cStrides(shape) {
   return stride
 }
 
-function createGribberishCodec(decodeZarrChunk) {
+/**
+ * @param {object} decoder
+ * @param {Function} [decoder.decode] A `decodeZarrChunk` that is ready to use.
+ * @param {(options?: object) => Promise<Function>} [decoder.load] Loads and
+ *   resolves to `decodeZarrChunk`. Called at most once at a time; a failed load
+ *   is retried on the next call.
+ */
+export function createGribberishCodec({ decode, load }) {
+  let decodeZarrChunk = decode ?? null
+  let loading = null
+
   /**
    * A read-only zarrita array-to-bytes codec that decodes each chunk (the raw
    * bytes of one GRIB message) with gribberish. Reads the same `"gribberish"`
@@ -51,6 +63,12 @@ function createGribberishCodec(decodeZarrChunk) {
     }
 
     decode(bytes) {
+      if (!decodeZarrChunk) {
+        throw new Error(
+          'The gribberish WebAssembly module is not loaded yet: open arrays through a registry set up with ' +
+            'registerGribberishCodec, or await loadGribberishCodec() before decoding directly',
+        )
+      }
       const { var: variable, adjust_longitude_range, north_up } = this.configuration
       const values = decodeZarrChunk(bytes, variable, adjust_longitude_range, north_up)
       const expected = this.shape.reduce((a, b) => a * b, 1)
@@ -67,12 +85,24 @@ function createGribberishCodec(decodeZarrChunk) {
     }
   }
 
-  /** Register the codec under `"gribberish"` in a zarrita codec registry. */
-  function registerGribberishCodec(registry) {
-    registry.set('gribberish', () => Promise.resolve(GribberishCodec))
+  /** Make the codec ready to decode (loading WebAssembly if needed) and return it. */
+  async function loadGribberishCodec(options) {
+    if (!decodeZarrChunk) {
+      loading ??= load(options).finally(() => {
+        loading = null
+      })
+      decodeZarrChunk = await loading
+    }
+    return GribberishCodec
   }
 
-  return { GribberishCodec, registerGribberishCodec }
-}
+  /**
+   * Register the codec under `"gribberish"` in a zarrita codec registry. Any
+   * WebAssembly is only loaded once an array using the codec is opened.
+   */
+  function registerGribberishCodec(registry, options) {
+    registry.set('gribberish', () => loadGribberishCodec(options))
+  }
 
-module.exports = { createGribberishCodec }
+  return { GribberishCodec, loadGribberishCodec, registerGribberishCodec }
+}
