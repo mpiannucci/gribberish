@@ -80,7 +80,7 @@ arrays whose chunks are raw GRIB messages, like the virtual stores written by
 the gribberish VirtualiZarr parser. It reads the same `"gribberish"` codec
 metadata as the Python `gribberish.zarr.GribberishCodec` and the Rust `zarrs`
 codec (`var`, `adjust_longitude_range`, `north_up`) and decodes to `float32` or
-`float64`.
+`float64`. It works in Node and in the browser.
 
 ```ts
 import * as zarr from 'zarrita'
@@ -94,7 +94,41 @@ const field = await zarr.get(tmp, [0, null, null])
 ```
 
 zarrita is not a dependency of this package; pass in the registry of the copy
-you use. The codec only decodes, so writing to these arrays fails.
+you use. The codec only decodes, so writing to these arrays fails. Like
+zarrita, this entry point is an ES module (`require` it only on Node versions
+that support `require()` of ES modules).
+
+### In the browser
+
+The browser codec is plain ES modules plus a WebAssembly file, so it works with
+a bundler or straight from a CDN, with no build step:
+
+```html
+<script type="module">
+  import * as zarr from 'https://cdn.jsdelivr.net/npm/zarrita/+esm'
+  import { registerGribberishCodec } from 'https://cdn.jsdelivr.net/npm/@mattnucc/gribberish/zarr.browser.mjs'
+
+  registerGribberishCodec(zarr.registry)
+  // ...open and read arrays as above
+</script>
+```
+
+(Pin a version, `@mattnucc/gribberish@<version>`, for anything long-lived.)
+
+Importing the codec loads nothing. The WebAssembly module (about 600 KB, 220 KB
+gzipped) is fetched once, the first time zarrita opens an array that uses the
+codec. It's fetched from next to the codec's JavaScript unless you pass
+`wasmUrl`, which you'll need if your bundler doesn't copy the `.wasm` file. The
+file is exported as `@mattnucc/gribberish/wasm/gribberish_bg.wasm`; with Vite:
+
+```ts
+import wasmUrl from '@mattnucc/gribberish/wasm/gribberish_bg.wasm?url'
+
+registerGribberishCodec(zarr.registry, { wasmUrl })
+```
+
+To call `GribberishCodec#decode` yourself rather than through zarrita, first
+`await loadGribberishCodec()`.
 
 ## Browser (WebAssembly)
 
@@ -112,11 +146,11 @@ const bytes = new Uint8Array(await (await fetch('/hrrr.grib2')).arrayBuffer())
 const msg = GribMessage.parseFromBuffer(bytes, 0)
 ```
 
-The entry point fetches and instantiates `wasm/gribberish_bg.wasm` with a
-top-level `await` when first imported, locating it with
-`new URL(..., import.meta.url)`. Bundlers that handle both (Vite, webpack 5,
-Rollup, esbuild with a `.wasm` file loader) copy the `.wasm` into your build.
-With Vite, exclude the package from dependency pre-bundling so the URL still
+Unlike the codec, the main entry point loads the WebAssembly module when it's
+imported (with a top-level `await`), so its API can stay synchronous, as in
+Node. It locates the `.wasm` with `new URL(..., import.meta.url)`, which most
+bundlers (Vite, webpack 5, Rollup) handle by copying the file into your build.
+With Vite, exclude the package from dependency pre-bundling so that URL still
 points at the `.wasm` during development:
 
 ```ts

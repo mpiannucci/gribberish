@@ -33,6 +33,25 @@ export declare class GribberishCodec {
   decode(bytes: Uint8Array): GribberishChunk
 }
 
+/** Options for loading the codec. Only used by the browser build. */
+export interface GribberishCodecOptions {
+  /**
+   * Where to fetch the WebAssembly module from, for when your bundler or host
+   * doesn't serve `gribberish_bg.wasm` next to the package's JavaScript. The
+   * file is exported as `@mattnucc/gribberish/wasm/gribberish_bg.wasm`. Only
+   * the first load uses it: the module is loaded once per page.
+   */
+  wasmUrl?: string | URL
+}
+
+/**
+ * Make the codec ready to decode and resolve to it. In the browser this loads
+ * the WebAssembly module (once); in Node it resolves immediately. Only needed
+ * before calling `GribberishCodec#decode` directly; arrays opened through a
+ * registry set up with `registerGribberishCodec` load it themselves.
+ */
+export declare function loadGribberishCodec(options?: GribberishCodecOptions): Promise<typeof GribberishCodec>
+
 /**
  * Register the codec under `"gribberish"` in a zarrita codec registry:
  *
@@ -42,5 +61,11 @@ export declare class GribberishCodec {
  *
  * registerGribberishCodec(zarr.registry)
  * ```
+ *
+ * In the browser, the WebAssembly module is only fetched once an array that
+ * uses the codec is opened.
  */
-export declare function registerGribberishCodec(registry: Map<string, () => Promise<unknown>>): void
+export declare function registerGribberishCodec(
+  registry: Map<string, () => Promise<unknown>>,
+  options?: GribberishCodecOptions,
+): void

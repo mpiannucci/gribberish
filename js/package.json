@@ -17,10 +17,11 @@
       "default": "./index.js"
     },
     "./zarr": {
-      "types": "./zarr.d.ts",
+      "types": "./zarr.d.mts",
       "browser": "./zarr.browser.mjs",
-      "default": "./zarr.js"
+      "default": "./zarr.mjs"
     },
+    "./wasm/gribberish_bg.wasm": "./wasm/gribberish_bg.wasm",
     "./package.json": "./package.json"
   },
   "keywords": [
@@ -35,10 +36,11 @@
     "index.d.ts",
     "index.js",
     "browser.mjs",
-    "zarr.d.ts",
-    "zarr.js",
+    "wasm.mjs",
+    "zarr.d.mts",
+    "zarr.mjs",
     "zarr.browser.mjs",
-    "zarr-codec.cjs",
+    "zarr-codec.mjs",
     "wasm/gribberish.js",
     "wasm/gribberish_bg.wasm",
     "wasm/package.json"

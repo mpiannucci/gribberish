@@ -1,4 +1,4 @@
-//! wasm-bindgen bindings for `wasm32-unknown-unknown`, loaded by `browser.js`.
+//! wasm-bindgen bindings for `wasm32-unknown-unknown`, loaded through `wasm.mjs`.
 //!
 //! These mirror the napi-rs bindings in `node.rs` so both builds satisfy the
 //! same `index.d.ts`: plain `Array`s where Node returns arrays, `null` for

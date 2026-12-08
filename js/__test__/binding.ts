@@ -1,11 +1,11 @@
 // The build under test: the Node-API addon by default, or with
-// GRIBBERISH_TEST_WASM=1 the browser entry points (`browser.js`,
-// `zarr.browser.js`) backed by the wasm32-unknown-unknown module.
+// GRIBBERISH_TEST_WASM=1 the browser entry points (`browser.mjs`,
+// `zarr.browser.mjs`) backed by the wasm32-unknown-unknown module.
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
 type Binding = typeof import('../index')
-type Zarr = typeof import('../zarr')
+type Zarr = typeof import('../zarr.mjs')
 
 export const WASM = process.env.GRIBBERISH_TEST_WASM === '1'
 
@@ -21,4 +21,4 @@ if (WASM) {
 }
 
 export const binding: Binding = WASM ? await import('../browser.mjs') : await import('../index')
-export const zarrCodec: Zarr = WASM ? await import('../zarr.browser.mjs') : await import('../zarr')
+export const zarrCodec: Zarr = WASM ? await import('../zarr.browser.mjs') : await import('../zarr.mjs')
