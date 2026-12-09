@@ -40,8 +40,10 @@ export function createGribberishCodec({ decode, load }) {
           throw new Error(`Unknown gribberish codec configuration key: ${key}`)
         }
       }
-      if (meta.data_type !== 'float64' && meta.data_type !== 'float32') {
-        throw new Error(`The gribberish codec only decodes to float32 or float64, not ${meta.data_type}`)
+      // zarrita 0.7+ passes `dataType`; 0.5 and 0.6 passed `data_type`.
+      const dataType = meta.dataType ?? meta.data_type
+      if (dataType !== 'float64' && dataType !== 'float32') {
+        throw new Error(`The gribberish codec only decodes to float32 or float64, not ${dataType}`)
       }
       this.kind = 'array_to_bytes'
       this.configuration = {
@@ -49,7 +51,7 @@ export function createGribberishCodec({ decode, load }) {
         adjust_longitude_range: Boolean(config.adjust_longitude_range),
         north_up: Boolean(config.north_up),
       }
-      this.dataType = meta.data_type
+      this.dataType = dataType
       this.shape = meta.shape
       this.stride = cStrides(meta.shape)
     }
