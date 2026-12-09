@@ -2,20 +2,20 @@
 authors = ["Matthew Iannucci <mpiannucci@gmail.com>"]
 edition = "2024"
 name = "gribberish_js"
-version = "1.12.1"
+version = "1.12.2"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-gribberish = { path = "../gribberish", version = "1.12.1", default-features = false, features = ["png"] }
+gribberish = { path = "../gribberish", version = "1.12.2", default-features = false, features = ["png"] }
 chrono = "0.4"
 
 # Node-API addon (napi-rs) for native targets.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 napi = { version = "3.0.0", features = ["chrono_date"] }
 napi-derive = "3.0.0"
-gribberish = { path = "../gribberish", version = "1.12.1", default-features = false, features = ["png", "jpeg"] }
+gribberish = { path = "../gribberish", version = "1.12.2", default-features = false, features = ["png", "jpeg"] }
 
 # wasm-bindgen module for browsers (wasm32-unknown-unknown).
 [target.'cfg(target_arch = "wasm32")'.dependencies]

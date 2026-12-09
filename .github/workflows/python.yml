@@ -129,9 +129,6 @@ jobs:
     strategy:
       matrix:
         platform:
-          - runner: macos-15-intel
-            target: x86_64
-            deployment_target: "10.12"
           - runner: macos-15
             target: aarch64
             deployment_target: "11.0"
