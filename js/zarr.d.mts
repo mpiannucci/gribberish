@@ -20,13 +20,19 @@ export interface GribberishChunk<T extends Float32Array | Float64Array = Float32
  * codec metadata as the Python and Rust codecs, so virtual stores written by
  * the gribberish VirtualiZarr parser can be read from JavaScript.
  */
+/**
+ * The chunk metadata zarrita passes to `fromConfig`: `dataType` from zarrita
+ * 0.7 onward, `data_type` in 0.5 and 0.6.
+ */
+export type GribberishCodecMeta = ({ dataType: string } | { data_type: string }) & { shape: number[] }
+
 export declare class GribberishCodec {
   readonly kind: 'array_to_bytes'
   readonly configuration: Required<GribberishCodecConfiguration>
-  constructor(configuration: GribberishCodecConfiguration | undefined, meta: { data_type: string; shape: number[] })
+  constructor(configuration: GribberishCodecConfiguration | undefined, meta: GribberishCodecMeta)
   static fromConfig(
     configuration: GribberishCodecConfiguration | undefined,
-    meta: { data_type: string; shape: number[] },
+    meta: GribberishCodecMeta,
   ): GribberishCodec
   /** Always throws: the codec is read-only. */
   encode(): never

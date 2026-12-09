@@ -42,6 +42,7 @@ function store(
   chunkShape: number[],
   dataType: string,
   chunks: Record<string, Uint8Array>,
+  arrayToArray: Record<string, unknown>[] = [],
 ) {
   const codec: Record<string, unknown> = { name: 'gribberish' }
   if (configuration) codec.configuration = configuration
@@ -53,12 +54,18 @@ function store(
     chunk_grid: { name: 'regular', configuration: { chunk_shape: chunkShape } },
     chunk_key_encoding: { name: 'default', configuration: { separator: '/' } },
     fill_value: 'NaN',
-    codecs: [codec],
+    codecs: [...arrayToArray, codec],
     attributes: {},
   }
   const files = new Map<string, Uint8Array>([['/arr/zarr.json', new TextEncoder().encode(JSON.stringify(metadata))]])
   for (const [key, bytes] of Object.entries(chunks)) files.set(`/arr/c/${key}`, bytes)
   return { get: async (key: string) => files.get(key) }
+}
+
+/** zarrita 0.7+ wraps codec errors in a CodecPipelineError whose `cause` is the codec's own error. */
+function causeMessage(error: unknown): string {
+  const cause = (error as Error | undefined)?.cause
+  return cause instanceof Error ? cause.message : String((error as Error | undefined)?.message)
 }
 
 async function readChunk(
@@ -160,11 +167,33 @@ test('reads a multi-chunk array with one message per chunk', async (t) => {
   t.deepEqual(Array.from(point.data as Float32Array), expected)
 })
 
+test('decodes through a scale_offset -> gribberish codec chain', async (t) => {
+  // Like virtual GFS stores that convert Kelvin to Celsius on read.
+  const [raw] = messages(GEAVG)
+  const expected = GribMessage.parseFromBuffer(raw, 0).data.map((v: number) => v - 273.15)
+  const s = store({ var: 'HGT' }, GEAVG_SHAPE, GEAVG_SHAPE, 'float64', { '0/0': raw }, [
+    { name: 'scale_offset', configuration: { offset: -273.15 } },
+  ])
+  const arr = await zarr.open.v3(zarr.root(s).resolve('arr'), { kind: 'array' })
+
+  const chunk = await zarr.get(arr)
+  t.true(chunk.data instanceof Float64Array)
+  t.deepEqual(chunk.shape, GEAVG_SHAPE)
+  t.deepEqual(Array.from(chunk.data as Float64Array), expected)
+})
+
+test('fromConfig accepts zarrita 0.7 (dataType) and 0.5/0.6 (data_type) chunk metadata', (t) => {
+  t.is((GribberishCodec.fromConfig({}, { dataType: 'float32', shape: [1] }) as any).dataType, 'float32')
+  t.is((GribberishCodec.fromConfig({}, { data_type: 'float32', shape: [1] }) as any).dataType, 'float32')
+  t.throws(() => GribberishCodec.fromConfig({}, { dataType: 'int32', shape: [1] }), {
+    message: /only decodes to float32 or float64, not int32/,
+  })
+})
+
 test('rejects a chunk shape that does not match the message', async (t) => {
   const [raw] = messages(GEAVG)
-  await t.throwsAsync(() => readChunk({ var: 'HGT' }, [10, 10], 'float64', raw), {
-    message: /decoded to 259920 values, but the chunk shape \[10,10\] holds 100/,
-  })
+  const error = await t.throwsAsync(() => readChunk({ var: 'HGT' }, [10, 10], 'float64', raw))
+  t.regex(causeMessage(error), /decoded to 259920 values, but the chunk shape \[10,10\] holds 100/)
 })
 
 test('rejects unsupported data types and unknown configuration', (t) => {
@@ -182,7 +211,6 @@ test('is read-only', (t) => {
 })
 
 test('surfaces invalid GRIB bytes as errors', async (t) => {
-  await t.throwsAsync(() => readChunk({}, [2, 2], 'float64', new Uint8Array(32)), {
-    message: /Failed to read GRIB message/,
-  })
+  const error = await t.throwsAsync(() => readChunk({}, [2, 2], 'float64', new Uint8Array(32)))
+  t.regex(causeMessage(error), /Failed to read GRIB message/)
 })
