@@ -178,7 +178,11 @@ pub enum MoistureProduct {
     #[description = "snow cover"]
     #[abbrev = "SNOWC"]
     #[unit = "%"]
-    SnowCover = 42,
+    SnowCover = 42, 
+    #[description = "total column rain water"]
+    #[abbrev = "TCRW"]
+    #[unit = "kgm-2"]
+    TotalColumnRainWater = 45,    
     #[description = "total column water"]
     #[abbrev = "TCW"]
     #[unit = "kgm-2"]
@@ -518,6 +522,14 @@ pub enum CloudProduct {
     #[abbrev = "CWORK"]
     #[unit = "Jkg-1"]
     CloudWorkFunction = 193,
+    #[description = "medium cloud cover"]
+    #[abbrev = "MCC"]
+    #[unit = "proportion"]
+    MediumCloudCoverEcmwf = 194,
+    #[description = "high cloud cover"]
+    #[abbrev = "HCC"]
+    #[unit = "proportion"]
+    HighCloudCoverEcmwf = 195,         
     Missing = 255,
 }
 
