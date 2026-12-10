@@ -179,6 +179,10 @@ pub enum MoistureProduct {
     #[abbrev = "SNOWC"]
     #[unit = "%"]
     SnowCover = 42, 
+    #[description = "total column rain water"]
+    #[abbrev = "TCRW"]
+    #[unit = "kgm-2"]
+    TotalColumnRainWater = 45,    
     #[description = "total column water"]
     #[abbrev = "TCW"]
     #[unit = "kgm-2"]
