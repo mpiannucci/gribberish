@@ -1,12 +1,8 @@
 use chrono::{DateTime, Duration, Utc};
-use gribberish_types::Parameter;
 
-use super::{
-    parameters::{category, parameter},
-    tables::{
-        DerivedForecastType, FixedSurfaceType, GeneratingProcess, ProbabilityType, TimeUnit,
-        TypeOfStatisticalProcessing,
-    },
+use super::tables::{
+    DerivedForecastType, FixedSurfaceType, GeneratingProcess, ProbabilityType, TimeUnit,
+    TypeOfStatisticalProcessing,
 };
 
 /// Inclusive wave period range `(lower, upper)` in seconds. Either limit is
@@ -78,18 +74,6 @@ pub trait ProductTemplate {
     /// templates that do not define a wave period range.
     fn wave_period_range(&self) -> Option<WavePeriodRange> {
         None
-    }
-
-    fn category(&self) -> &'static str {
-        category(self.discipline(), self.category_value())
-    }
-
-    fn parameter(&self) -> Option<Parameter> {
-        parameter(
-            self.discipline(),
-            self.category_value(),
-            self.parameter_value(),
-        )
     }
 
     /// Valid time of the forecast, or the start of the statistical time

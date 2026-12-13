@@ -240,14 +240,6 @@ pub enum WavesProduct {
     #[abbrev = "WDWTSWEL"]
     #[unit = "-"]
     ThirdSwellPartitionWaveDirectionalWidth = 58,
-    #[description = "wave steepness"]
-    #[abbrev = "WSTP"]
-    #[unit = "porportion"]
-    WaveSteepness = 192,
-    #[description = "wave length"]
-    #[abbrev = "WLENG"]
-    #[unit = "-"]
-    WaveLength = 193,
     Missing = 255,
 }
 
@@ -274,6 +266,7 @@ pub enum CurrentsProduct {
     #[abbrev = "RIPCOP"]
     #[unit = "%"]
     RipCurrentProbability = 4,
+    Missing = 255,
 }
 
 #[repr(u8)]
@@ -287,38 +280,7 @@ pub enum SurfacePropertiesProduct {
     #[abbrev = "DSLM"]
     #[unit = "m"]
     DeviationOfSeaLevelMean = 1,
-    #[description = "total water level accounting for tide, wind and waves"]
-    #[abbrev = "TWLWAV"]
-    #[unit = "m"]
-    TotalWaterLevelTideWindWaves = 205,
-    #[description = "total water level increase due to waves"]
-    #[abbrev = "RUNUP"]
-    #[unit = "m"]
-    TotalWaterLevelIncreaseWaves = 206,
-    #[description = "mean water level increase due to waves"]
-    #[abbrev = "SETUP"]
-    #[unit = "m"]
-    MeanWaterLevelIncreaseWaves = 207,
-    #[description = "time varying water level increase due to waves"]
-    #[abbrev = "SWASH"]
-    #[unit = "m"]
-    TimeVaryingWaterLevelIncreaseWaves = 208,
-    #[description = "total water level above dune toe"]
-    #[abbrev = "TWLDT"]
-    #[unit = "m"]
-    TotalWaterLevelAboveDuneToe = 209,
-    #[description = "total water level above dune crest"]
-    #[abbrev = "TWLDC"]
-    #[unit = "m"]
-    TotalWaterLevelAboveDuneCrest = 210,
-    #[description = "erosion occurrence probability"]
-    #[abbrev = "EROSNP"]
-    #[unit = "%"]
-    ErosionOccuranceProbability = 252,
-    #[description = "overwash occurrence probability"]
-    #[abbrev = "OWASHP"]
-    #[unit = "%"]
-    OverwashOccuranceProbability = 253,
+    Missing = 255,
 }
 
 #[repr(u8)]
@@ -403,13 +365,11 @@ pub enum IceProduct {
 
 pub fn oceanographic_parameter(category: u8, parameter: u8) -> Option<Parameter> {
     match category {
-        0 => Some(Parameter::from(WavesProduct::from(parameter))),
-        1 => Some(Parameter::from(CurrentsProduct::from(parameter))),
-        2 => Some(Parameter::from(IceProduct::from(parameter))),
-        3 => Some(Parameter::from(SurfacePropertiesProduct::from(parameter))),
-        4 => Some(Parameter::from(SubSurfacePropertiesProduct::from(
-            parameter,
-        ))),
+        0 => lookup!(WavesProduct, parameter),
+        1 => lookup!(CurrentsProduct, parameter),
+        2 => lookup!(IceProduct, parameter),
+        3 => lookup!(SurfacePropertiesProduct, parameter),
+        4 => lookup!(SubSurfacePropertiesProduct, parameter),
         _ => None,
     }
 }

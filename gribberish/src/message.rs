@@ -2,6 +2,7 @@ use crate::error::GribberishError;
 use crate::grib1::Grib1Message;
 use crate::sections::{indicator::Discipline, section::Section, section::SectionIterator};
 use crate::templates::grid_definition::GridDefinitionTemplate;
+use crate::templates::product::parameters;
 use crate::templates::product::product_template::{ProductTemplate, WavePeriodRange};
 use crate::templates::product::tables::{
     DerivedForecastType, FixedSurfaceType, GeneratingProcess, ProbabilityType, TimeUnit,
@@ -413,19 +414,35 @@ impl<'a> Message<'a> {
         Ok(format!("({}, {}, {})", discipline, category, parameter))
     }
 
+    /// Originating centre (WMO Common Code Table C-11), e.g. 7 for NCEP or 98 for ECMWF.
+    pub fn originating_centre(&self) -> Result<u16, GribberishError> {
+        match self {
+            Message::Grib1 { message, .. } => Ok(message.center_id() as u16),
+            Message::Grib2 { .. } => Ok(unwrap_or_return!(
+                self.sections().find_map(|s| match s {
+                    Section::Identification(identification) =>
+                        Some(identification.originating_centre()),
+                    _ => None,
+                }),
+                GribberishError::MessageError(
+                    "Identification section not found when reading originating centre".into()
+                )
+            )),
+        }
+    }
+
+    /// The message's parameter. Local parameter numbers resolve against the
+    /// originating centre's table; anything no known table defines comes back as
+    /// a placeholder named after its `(discipline, category, number)`.
     pub fn parameter(&self) -> Result<Parameter, GribberishError> {
+        let centre = self.originating_centre()?;
+        let discipline = self.discipline_value()?;
         let product_template = self.product_template()?;
+        let category = product_template.category_value();
+        let number = product_template.parameter_value();
 
-        let parameter = unwrap_or_return!(
-            product_template.parameter(),
-            GribberishError::MessageError(format!(
-                "This Product and Parameter is currently not supported: ({}, {})",
-                product_template.category_value(),
-                product_template.parameter_value()
-            ))
-        );
-
-        Ok(parameter)
+        Ok(parameters::parameter(centre, discipline, category, number)
+            .unwrap_or_else(|| parameters::unknown_parameter(discipline, category, number)))
     }
 
     pub fn category(&self) -> Result<String, GribberishError> {
@@ -433,7 +450,12 @@ impl<'a> Message<'a> {
             Message::Grib1 { .. } => Ok("unknown".to_string()),
             Message::Grib2 { .. } => {
                 let product_template = self.product_template()?;
-                Ok(product_template.category().to_owned())
+                Ok(parameters::category(
+                    self.originating_centre()?,
+                    self.discipline_value()?,
+                    product_template.category_value(),
+                )
+                .to_owned())
             }
         }
     }

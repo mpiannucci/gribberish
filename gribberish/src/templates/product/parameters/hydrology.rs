@@ -37,7 +37,7 @@ pub enum HydrologyBasicProduct {
 
 pub fn hydrology_parameter(category: u8, parameter: u8) -> Option<Parameter> {
     match category {
-        0 => Some(Parameter::from(HydrologyBasicProduct::from(parameter))),
+        0 => lookup!(HydrologyBasicProduct, parameter),
         _ => None,
     }
 }

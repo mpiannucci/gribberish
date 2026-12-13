@@ -188,7 +188,13 @@ mod tests {
         assert_eq!(template.parameter_value(), 239);
         assert_eq!(template.percentile_value(), Some(90));
 
-        let parameter = template.parameter().expect("CWASP should resolve");
+        let parameter = crate::templates::product::parameters::parameter(
+            crate::templates::product::parameters::NCEP,
+            template.discipline(),
+            template.category_value(),
+            template.parameter_value(),
+        )
+        .expect("CWASP should resolve");
         assert_eq!(parameter.abbrev, "CWASP");
     }
 }

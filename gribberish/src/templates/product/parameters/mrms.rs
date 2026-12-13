@@ -657,25 +657,17 @@ pub enum MRMSLevel3Product {
 
 pub fn multiradar_parameter(category: u8, parameter: u8) -> Option<Parameter> {
     match category {
-        2 => Some(Parameter::from(MRMSLightningProduct::from(parameter))),
-        3 => Some(Parameter::from(MRMSConvectionProduct::from(parameter))),
-        6 => Some(Parameter::from(MRMSPrecipitationProduct::from(parameter))),
-        7 => Some(Parameter::from(MRMSModelProduct::from(parameter))),
-        8 => Some(Parameter::from(MRMSQualityProduct::from(parameter))),
-        9 => Some(Parameter::from(MRMSMultiRadarReflectivityProduct::from(
-            parameter,
-        ))),
-        10 => Some(Parameter::from(MRMSCompositeReflectivityProduct::from(
-            parameter,
-        ))),
-        11 => Some(Parameter::from(MRMSMergedReflectivityProduct::from(
-            parameter,
-        ))),
-        12 => Some(Parameter::from(MRMSFlashProduct::from(parameter))),
-        13 => Some(Parameter::from(MRMSConvectiveForecastProduct::from(
-            parameter,
-        ))),
-        14 => Some(Parameter::from(MRMSLevel3Product::from(parameter))),
+        2 => lookup!(MRMSLightningProduct, parameter),
+        3 => lookup!(MRMSConvectionProduct, parameter),
+        6 => lookup!(MRMSPrecipitationProduct, parameter),
+        7 => lookup!(MRMSModelProduct, parameter),
+        8 => lookup!(MRMSQualityProduct, parameter),
+        9 => lookup!(MRMSMultiRadarReflectivityProduct, parameter),
+        10 => lookup!(MRMSCompositeReflectivityProduct, parameter),
+        11 => lookup!(MRMSMergedReflectivityProduct, parameter),
+        12 => lookup!(MRMSFlashProduct, parameter),
+        13 => lookup!(MRMSConvectiveForecastProduct, parameter),
+        14 => lookup!(MRMSLevel3Product, parameter),
         _ => None,
     }
 }

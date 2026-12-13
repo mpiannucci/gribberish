@@ -1,16 +1,77 @@
-/// ECMWF local GRIB2 parameter support (discipline 192)
-///
-/// ECMWF encodes many local parameters in GRIB2 using discipline=192.
-/// The category number corresponds to the GRIB1 table number (e.g., category=128
-/// maps to ECMWF GRIB1 table 128), and the parameter number matches the GRIB1
-/// parameter number within that table.
-///
-/// Reference: ecCodes localConcepts definitions at
-/// https://github.com/ecmwf/eccodes/tree/develop/definitions/grib2/localConcepts/ecmf/
+//! ECMWF local GRIB2 parameters (originating centre 98).
+//!
+//! ECMWF uses the local range in two ways:
+//! - numbers 192-254 within WMO categories, as listed in the enums below;
+//! - the local discipline 192, where the category is the GRIB1 table number
+//!   (category=128 maps to ECMWF GRIB1 table 128) and the parameter number is
+//!   the GRIB1 parameter number within that table.
+//!
+//! Reference: ecCodes localConcepts definitions at
+//! https://github.com/ecmwf/eccodes/tree/develop/definitions/grib2/localConcepts/ecmf/
 use crate::grib1::ecmwf_table_128::ECMWF_TABLE_128;
 use crate::grib1::ecmwf_table_140::ECMWF_TABLE_140;
 use crate::grib1::ecmwf_table_228::ECMWF_TABLE_228;
+use gribberish_macros::{DisplayDescription, FromValue, ToParameter};
 use gribberish_types::Parameter;
+
+#[repr(u8)]
+#[derive(Eq, PartialEq, Debug, DisplayDescription, FromValue, ToParameter)]
+pub enum EcmwfMoistureProduct {
+    #[description = "snowfall"]
+    #[abbrev = "SF"]
+    #[unit = "m"]
+    SnowfallEcmwf = 198,
+    #[description = "snow depth water equivalent"]
+    #[abbrev = "SD"]
+    #[unit = "m"]
+    SnowDepthWaterEquivalent = 254,
+    Missing = 255,
+}
+
+#[repr(u8)]
+#[derive(Eq, PartialEq, Debug, DisplayDescription, FromValue, ToParameter)]
+pub enum EcmwfCloudProduct {
+    #[description = "total cloud cover"]
+    #[abbrev = "TCC"]
+    #[unit = "proportion"]
+    TotalCloudCoverEcmwf = 192,
+    #[description = "medium cloud cover"]
+    #[abbrev = "MCC"]
+    #[unit = "proportion"]
+    MediumCloudCoverEcmwf = 194,
+    #[description = "high cloud cover"]
+    #[abbrev = "HCC"]
+    #[unit = "proportion"]
+    HighCloudCoverEcmwf = 195,
+    Missing = 255,
+}
+
+#[repr(u8)]
+#[derive(Eq, PartialEq, Debug, DisplayDescription, FromValue, ToParameter)]
+pub enum EcmwfPhysicalAtmosphericProperties {
+    #[description = "snow albedo"]
+    #[abbrev = "ASN"]
+    #[unit = "proportion"]
+    SnowAlbedo = 192,
+    Missing = 255,
+}
+
+pub fn ecmwf_parameter(discipline: u8, category: u8, number: u8) -> Option<Parameter> {
+    match (discipline, category) {
+        (0, 1) => lookup!(EcmwfMoistureProduct, number),
+        (0, 6) => lookup!(EcmwfCloudProduct, number),
+        (0, 19) => lookup!(EcmwfPhysicalAtmosphericProperties, number),
+        (192, _) => ecmwf_local_parameter(category, number),
+        _ => None,
+    }
+}
+
+pub fn ecmwf_category(discipline: u8, category: u8) -> &'static str {
+    match discipline {
+        192 => ecmwf_local_category(category),
+        _ => "other",
+    }
+}
 
 /// Look up an ECMWF local parameter from discipline=192 GRIB2 messages.
 /// The category corresponds to the GRIB1 table number.
@@ -82,13 +143,13 @@ mod tests {
 
     #[test]
     fn test_ecmwf_discipline_192_dispatch() {
-        use crate::templates::product::parameters::parameter;
+        use crate::templates::product::parameters::{parameter, ECMWF};
 
         // Verify discipline=192 is wired into the top-level dispatch
-        let p = parameter(192, 128, 139).unwrap();
+        let p = parameter(ECMWF, 192, 128, 139).unwrap();
         assert_eq!(p.abbrev, "stl1");
 
         // Unknown category returns None
-        assert!(parameter(192, 99, 0).is_none());
+        assert!(parameter(ECMWF, 192, 99, 0).is_none());
     }
 }
