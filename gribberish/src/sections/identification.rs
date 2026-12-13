@@ -71,6 +71,23 @@ impl<'a> IdentificationSection<'a> {
         IdentificationSection { data }
     }
 
+    /// Originating centre (WMO Common Code Table C-11), e.g. 7 for NCEP or 98 for ECMWF.
+    pub fn originating_centre(&self) -> u16 {
+        read_u16_from_bytes(self.data, 5).unwrap_or(u16::MAX)
+    }
+
+    pub fn originating_subcentre(&self) -> u16 {
+        read_u16_from_bytes(self.data, 7).unwrap_or(u16::MAX)
+    }
+
+    pub fn master_tables_version(&self) -> u8 {
+        self.data[9]
+    }
+
+    pub fn local_tables_version(&self) -> u8 {
+        self.data[10]
+    }
+
     pub fn reference_date_significance(&self) -> ReferenceDataSignificance {
         self.data[11].into()
     }

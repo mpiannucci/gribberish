@@ -44,38 +44,6 @@ pub enum VegetationProduct {
     #[abbrev = "SM"]
     #[unit = "kgm-3"]
     SoilMoisture = 22,
-    #[description = "volumetric soil moisture content (NCEP)"]
-    #[abbrev = "SOILW"]
-    #[unit = "proportion"]
-    VolumetricSoilMoistureContentNcep = 192,
-    #[description = "ground heat flux (NCEP)"]
-    #[abbrev = "GFLUX"]
-    #[unit = "Wm-2"]
-    GroundHeatFluxNcep = 193,
-    #[description = "moisture availability (NCEP)"]
-    #[abbrev = "MSTAV"]
-    #[unit = "%"]
-    MoistureAvailabilityNcep = 194,
-    #[description = "plant canopy surface water (NCEP)"]
-    #[abbrev = "CNWAT"]
-    #[unit = "kgm-2"]
-    PlantCanopySurfaceWaterNcep = 196,
-    #[description = "vegetation type"]
-    #[abbrev = "VGTYP"]
-    #[unit = "integer"]
-    VegetationType = 198,
-    #[description = "wilting point"]
-    #[abbrev = "WILT"]
-    #[unit = "fraction"]
-    WiltingPoint = 201,
-    #[description = "seasonally minimum green vegetation fraction"]
-    #[abbrev = "VEGMIN"]
-    #[unit = "%"]
-    SeasonalMinGreenVegetationFraction = 231,
-    #[description = "seasonally maximum green vegetation fraction"]
-    #[abbrev = "VEGMAX"]
-    #[unit = "%"]
-    SeasonalMaxGreenVegetationFraction = 232,
     Missing = 255,
 }
 
@@ -114,18 +82,6 @@ pub enum SoilProduct {
     #[abbrev = "WILT"]
     #[unit = "proportion"]
     VolumetricWiltingPoint = 27,
-    #[description = "liquid volumetric soil moisture (non frozen)"]
-    #[abbrev = "SOILL"]
-    #[unit = "proportion"]
-    LiquidVolumetricSoilMoistureNonFrozen = 192,
-    #[description = "field capacity"]
-    #[abbrev = "FLDCP"]
-    #[unit = "proportion"]
-    FieldCapacity = 200,
-    #[description = "field capacity"]
-    #[abbrev = "FLDCP"]
-    #[unit = "proportion"]
-    FieldCapacityNcep = 203,
     Missing = 255,
 }
 
@@ -153,9 +109,9 @@ pub enum FireWeatherProduct {
 
 pub fn land_surface_parameter(category: u8, parameter: u8) -> Option<Parameter> {
     match category {
-        0 => Some(Parameter::from(VegetationProduct::from(parameter))),
-        3 => Some(Parameter::from(SoilProduct::from(parameter))),
-        4 => Some(Parameter::from(FireWeatherProduct::from(parameter))),
+        0 => lookup!(VegetationProduct, parameter),
+        3 => lookup!(SoilProduct, parameter),
+        4 => lookup!(FireWeatherProduct, parameter),
         _ => None,
     }
 }
