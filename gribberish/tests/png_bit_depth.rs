@@ -49,6 +49,17 @@ fn assert_values(values: &[f64], raw: impl Iterator<Item = u32>) {
 }
 
 #[test]
+fn png_unpacks_constant_field_without_an_image() {
+    let values = DataRepresentationSection::from_data(&png_section(12, 0))
+        .data_representation_template()
+        .unwrap()
+        .unpack(BitSlice::empty())
+        .unwrap();
+
+    assert_eq!(values, vec![-3.0; 12]);
+}
+
+#[test]
 fn png_unpacks_one_point_per_sample_at_8_and_16_bits() {
     let raw8: [u8; 12] = [30, 31, 32, 33, 0, 255, 30, 60, 90, 120, 150, 180];
     let values = unpack_png(png::BitDepth::Eight, 8, &raw8);

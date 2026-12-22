@@ -3,6 +3,7 @@ use bitvec::prelude::*;
 use super::{tables::OriginalFieldValue, DataRepresentationTemplate};
 use crate::{
     error::GribberishError,
+    sections::data_representation::DataRepresentationSection,
     templates::template::{Template, TemplateType},
     utils::{iter::ScaleGribValueIterator, read_f32_from_bytes, read_u16_from_bytes},
 };
@@ -74,6 +75,13 @@ impl DataRepresentationTemplate<f64> for PNGDataRepresentationTemplate {
     }
 
     fn unpack(&self, bits: &BitSlice<u8, Msb0>) -> Result<Vec<f64>, GribberishError> {
+        if self.bit_count() == 0 {
+            let count = DataRepresentationSection::from_data(&self.data).data_point_count();
+            let value = f64::from(self.reference_value())
+                * 10_f64.powi(-i32::from(self.decimal_scale_factor()));
+            return Ok(vec![value; count]);
+        }
+
         let bytes: Vec<u8> = bits.to_bitvec().into();
 
         let png_error = |e: png::DecodingError| {
