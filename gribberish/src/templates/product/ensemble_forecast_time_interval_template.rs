@@ -247,7 +247,9 @@ impl ProductTemplate for EnsembleForecastTimeIntervalTemplate {
             let time_range_duration = self
                 .time_range_unit()
                 .duration(self.time_range_length() as i64);
-            Some(reference_date + self.time_interval_duration() + time_range_duration)
+            reference_date
+                .checked_add_signed(self.time_interval_duration())?
+                .checked_add_signed(time_range_duration)
         }
     }
 

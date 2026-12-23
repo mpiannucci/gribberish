@@ -1,9 +1,6 @@
-use bitvec::prelude::*;
-
 use super::grib_section::GribSection;
-use crate::utils::read_u32_from_bytes;
-use std::iter::Iterator;
-use std::vec::Vec;
+use crate::utils::bitmap::{count_present, expand};
+use crate::utils::{read_u32_from_bytes, read_u8_from_bytes};
 
 pub struct BitmapSection<'a> {
     data: &'a [u8],
@@ -15,38 +12,32 @@ impl<'a> BitmapSection<'a> {
     }
 
     pub fn has_bitmap(&self) -> bool {
-        self.data[5] == 0
+        self.data.get(5) == Some(&0)
     }
 
     pub fn raw_bitmap_data(&self) -> &[u8] {
-        &self.data[6..]
+        self.data.get(6..).unwrap_or_default()
     }
 
+    /// Spread packed values over the points the bitmap marks as present, with NaN for the
+    /// rest. If there are too few values for the bitmap, every point is NaN.
     pub fn map_data(&self, unmapped_data: Vec<f64>) -> Vec<f64> {
-        let bitmask = self.raw_bitmap_data().view_bits::<Msb0>();
-        let defined = bitmask.count_ones();
-        if unmapped_data.len() < defined {
-            return vec![f64::NAN; bitmask.len()];
-        }
+        let bitmap = self.raw_bitmap_data();
+        self.map_points(unmapped_data, bitmap.len() * 8)
+    }
 
-        // Grow to exactly the grid size (plain `resize` may double capacity),
-        // then spread the packed values out in place, back to front. Point `i`
-        // takes packed value `src`, the number of set bits before it, so
-        // `src <= i` and that slot has not been overwritten yet.
-        let mut data = unmapped_data;
-        data.reserve_exact(bitmask.len().saturating_sub(data.len()));
-        data.resize(bitmask.len(), 0.0);
-        let mut src = defined;
-        for (i, mask) in bitmask.iter().enumerate().rev() {
-            data[i] = if *mask {
-                src -= 1;
-                data[src]
-            } else {
-                f64::NAN
-            };
+    /// [`map_data`](Self::map_data) for a grid of `points` points, ignoring any padding at
+    /// the end of the bitmap, which must be long enough.
+    pub(crate) fn map_points(&self, mut values: Vec<f64>, points: usize) -> Vec<f64> {
+        let bitmap = self.raw_bitmap_data();
+        let present = count_present(bitmap, points);
+        if values.len() < present {
+            values.clear();
+            values.resize(points, f64::NAN);
+            return values;
         }
-
-        data
+        expand(&mut values, bitmap, points, present);
+        values
     }
 
     pub fn data_index(&self, index: usize) -> Option<usize> {
@@ -54,51 +45,22 @@ impl<'a> BitmapSection<'a> {
             return Some(index);
         }
 
-        // 110101011 01101101
-        // 012345678
-        // 5 - 2 = 3
-        let bitmask = self.raw_bitmap_data().view_bits::<Msb0>();
-        if bitmask.len() <= index || !bitmask[index] {
+        let bitmap = self.raw_bitmap_data();
+        let byte = bitmap.get(index / 8)?;
+        if byte & (0x80 >> (index % 8)) == 0 {
             return None;
         }
-
-        let mut nan_count: usize = 0;
-        for i in (0..index).rev() {
-            if !bitmask[i] {
-                nan_count += 1;
-            }
-        }
-
-        Some(index - nan_count)
-
-        // EXPERIMENTAL
-        // let raw_bitmap = self.raw_bitmap_data();
-        // let mut index_counter: usize = 0;
-
-        // for i in 0..raw_bitmap.len() {
-        //     let valid_count = positive_bit_count(&raw_bitmap[i]);
-        //     if index > i * 8 {
-        //         // println!("{}: {}", index_counter, valid_count);
-        //         index_counter += valid_count as usize;
-        //         continue;
-        //     }
-
-        //     let bits = byte_to_bits(&raw_bitmap[i]);
-        //     let stop_index = (i*8) - index;
-        //     index_counter += raw_bitmap[0..stop_index].iter().sum::<u8>() as usize;
-        //     break;
-        // }
-
-        // Some(index_counter.into())
+        // The packed values hold one entry for each set bit before this one.
+        Some(count_present(bitmap, index))
     }
 }
 
 impl<'a> GribSection for BitmapSection<'a> {
     fn len(&self) -> usize {
-        read_u32_from_bytes(&self.data[0..4], 0).unwrap_or(0) as usize
+        read_u32_from_bytes(self.data, 0).unwrap_or(0) as usize
     }
 
     fn number(&self) -> u8 {
-        self.data[4]
+        read_u8_from_bytes(self.data, 4).unwrap_or(0)
     }
 }

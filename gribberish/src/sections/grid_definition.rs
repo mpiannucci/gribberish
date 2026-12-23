@@ -4,7 +4,7 @@ use crate::{
         GridDefinitionTemplate, LambertConformalTemplate, LatLngTemplate, MercatorTemplate,
         PolarStereographicTemplate,
     },
-    utils::{read_u16_from_bytes, read_u32_from_bytes},
+    utils::{read_u16_from_bytes, read_u32_from_bytes, read_u8_from_bytes},
 };
 use gribberish_macros::{DisplayDescription, FromValue};
 
@@ -42,7 +42,7 @@ impl<'a> GridDefinitionSection<'a> {
     }
 
     pub fn grid_source(&self) -> GridSource {
-        self.data[5].into()
+        read_u8_from_bytes(self.data, 5).unwrap_or(u8::MAX).into()
     }
 
     pub fn data_point_count(&self) -> usize {
@@ -50,11 +50,11 @@ impl<'a> GridDefinitionSection<'a> {
     }
 
     pub fn optional_defining_number(&self) -> u8 {
-        self.data[10]
+        read_u8_from_bytes(self.data, 10).unwrap_or(u8::MAX)
     }
 
     pub fn defining_number_interpretation(&self) -> NumberListInterpretation {
-        self.data[11].into()
+        read_u8_from_bytes(self.data, 11).unwrap_or(u8::MAX).into()
     }
 
     pub fn grid_definition_template_number(&self) -> u16 {
@@ -63,6 +63,16 @@ impl<'a> GridDefinitionSection<'a> {
 
     pub fn grid_definition_template(&self) -> Option<Box<dyn GridDefinitionTemplate>> {
         let template_number = self.grid_definition_template_number();
+        // The templates read their fields at fixed offsets.
+        let minimum_length = match template_number {
+            0 | 10 => 72,
+            20 => 65,
+            30 => 81,
+            _ => return None,
+        };
+        if self.data.len() < minimum_length {
+            return None;
+        }
         match template_number {
             0 => Some(Box::new(LatLngTemplate::new(self.data.to_vec()))),
             10 => Some(Box::new(MercatorTemplate::new(self.data.to_vec()))),
@@ -77,10 +87,10 @@ impl<'a> GridDefinitionSection<'a> {
 
 impl<'a> GribSection for GridDefinitionSection<'a> {
     fn len(&self) -> usize {
-        read_u32_from_bytes(&self.data[0..4], 0).unwrap_or(0) as usize
+        read_u32_from_bytes(self.data, 0).unwrap_or(0) as usize
     }
 
     fn number(&self) -> u8 {
-        self.data[4]
+        read_u8_from_bytes(self.data, 4).unwrap_or(0)
     }
 }

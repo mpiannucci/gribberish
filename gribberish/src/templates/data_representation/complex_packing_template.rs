@@ -1,15 +1,19 @@
 use crate::sections::data_representation::DataRepresentationSection;
 use bitvec::prelude::*;
 
-use crate::{error::GribberishError, utils::iter::ScaleGribValueIterator};
-use itertools::izip;
-
 use crate::{
+    error::GribberishError,
     templates::template::{Template, TemplateType},
-    utils::{read_f32_from_bytes, read_u16_from_bytes, read_u32_from_bytes},
+    utils::{
+        alloc::{try_filled, try_zeroed},
+        bits::{bits_to_bytes, read_run},
+        read_f32_from_bytes, read_u16_from_bytes, read_u32_from_bytes,
+        scaling::Scaling,
+    },
 };
 
 use super::{
+    complex_groups::{GroupHeader, Groups, MissingMarkers},
     tables::{GroupSplittingMethod, MissingValueManagement, OriginalFieldValue},
     DataRepresentationTemplate,
 };
@@ -112,6 +116,27 @@ impl ComplexPackingDataRepresentationTemplate {
     pub fn group_length_bits(&self) -> u8 {
         self.data[46]
     }
+
+    fn group_header(&self) -> GroupHeader {
+        GroupHeader {
+            group_count: self.number_of_groups() as usize,
+            reference_bits: self.bit_count() as usize,
+            width_reference: self.group_width_reference() as usize,
+            width_bits: self.group_width_bits() as usize,
+            length_reference: self.group_length_reference() as usize,
+            length_increment: self.group_length_increment() as usize,
+            last_length: self.group_last_length() as usize,
+            length_bits: self.group_length_bits() as usize,
+        }
+    }
+
+    fn scaling(&self) -> Scaling {
+        Scaling::new(
+            self.binary_scale_factor(),
+            self.decimal_scale_factor(),
+            self.reference_value(),
+        )
+    }
 }
 
 impl DataRepresentationTemplate<f64> for ComplexPackingDataRepresentationTemplate {
@@ -124,116 +149,68 @@ impl DataRepresentationTemplate<f64> for ComplexPackingDataRepresentationTemplat
     }
 
     fn unpack(&self, bits: &BitSlice<u8, Msb0>) -> Result<Vec<f64>, GribberishError> {
-        let ng = self.number_of_groups() as usize;
-        if ng == 0 {
-            let count = DataRepresentationSection::from_data(&self.data).data_point_count();
+        self.unpack_bytes(&bits_to_bytes(bits), 0)
+    }
+
+    fn unpack_bytes(&self, data: &[u8], grid_points: usize) -> Result<Vec<f64>, GribberishError> {
+        let count = DataRepresentationSection::from_data(&self.data).data_point_count();
+        if self.number_of_groups() == 0 {
             // Decode zero-group constants as the reference value without scaling.
             // This follows a long-standing NCEP convention arising from a decimal-scaling bug:
             // https://www.cpc.ncep.noaa.gov/products/wesley/wgrib2/g2clib.html
             // We match wgrib2, ecCodes and GDAL default behavior.
-            return Ok(vec![self.reference_value() as f64; count]);
+            return try_filled(self.reference_value() as f64, count, grid_points);
         }
-        let nbits = self.bit_count() as usize;
 
-        let group_references = (0..ng).map(|ig| {
-            if nbits == 0 {
-                0
-            } else {
-                let start = ig * nbits;
-                bits[start..start + nbits].load_be::<u32>()
-            }
-        });
+        let mut groups = Groups::new(data, 0, self.group_header())?;
+        let mut values = try_zeroed(groups.value_count(count)?, grid_points)?;
+        let scaling = self.scaling();
+        let missing = MissingMarkers::new(self.missing_value_management());
+        let reference_bits = self.bit_count() as usize;
 
-        let group_widths_start = ((ng * nbits) as f32 / 8.0).ceil() as usize * 8;
-        let n_width_bits = self.group_width_bits() as usize;
-        let group_widths = (0..ng).map(|ig| {
-            if n_width_bits == 0 {
-                self.group_width_reference() as u32
-            } else {
-                let start = group_widths_start + ig * n_width_bits;
-                bits[start..start + n_width_bits].load_be::<u32>()
-                    + self.group_width_reference() as u32
-            }
-        });
+        let mut raw = [0u32; CHUNK];
+        let mut remaining = values.as_mut_slice();
+        while let Some(group) = groups.next_group()? {
+            let (output, rest) = std::mem::take(&mut remaining).split_at_mut(group.length);
+            remaining = rest;
+            let reference = group.reference as i32;
 
-        let group_lengths_start =
-            group_widths_start + (((n_width_bits * ng) as f32 / 8.0).ceil() as usize * 8);
-        let n_length_bits = self.group_length_bits() as usize;
-        let group_lengths = (0..ng).map(|ig| {
-            // The last group uses its explicit length, not the scaled descriptor.
-            if ig == ng - 1 {
-                self.group_last_length()
-            } else if n_length_bits == 0 {
-                self.group_length_reference()
-            } else {
-                let start = group_lengths_start + ig * n_length_bits;
-                bits[start..start + n_length_bits].load_be::<u32>()
-                    * self.group_length_increment() as u32
-                    + self.group_length_reference()
-            }
-        });
-
-        let mut pos =
-            group_lengths_start + (((n_length_bits * ng) as f32 / 8.0).ceil() as usize * 8);
-
-        // GRIB2 template 5.2 note 10 puts zero-width missing patterns in the group reference.
-        let missing_management = self.missing_value_management();
-        let has_primary_missing = missing_management != MissingValueManagement::NoMissingValues;
-        let has_secondary_missing =
-            missing_management == MissingValueManagement::IncludesMissingPrimarySecondary;
-        let is_missing = move |value: u32, field_bits: usize| -> bool {
-            let all_ones = if field_bits == 0 {
-                0
-            } else {
-                u32::MAX >> (32 - field_bits)
-            };
-            (has_primary_missing && value == all_ones)
-                || (has_secondary_missing && field_bits != 0 && value == all_ones - 1)
-        };
-
-        let scaled = izip!(group_references, group_widths, group_lengths)
-            .flat_map(|(reference, width, length)| {
-                let n_bits = (width * length) as usize;
-                let group_values = (0..length).map(move |i| {
-                    let value = if width == 0 {
-                        0u32
-                    } else {
-                        bits[pos + (i * width) as usize
-                            ..pos + (i * width) as usize + width as usize]
-                            .load_be::<u32>()
-                    };
-                    let missing = if width == 0 {
-                        is_missing(reference, nbits)
-                    } else {
-                        is_missing(value, width as usize)
-                    };
-                    if missing {
-                        f64::NAN
-                    } else {
-                        let raw = as_signed!(value, 32, i32);
-                        (raw + reference as i32) as f64
-                    }
+            if group.width == 0 {
+                output.fill(if missing.is_missing(group.reference, reference_bits) {
+                    f64::NAN
+                } else {
+                    scaling.apply(reference as f64)
                 });
+                continue;
+            }
 
-                pos += n_bits;
+            let mut position = group.position;
+            for output in output.chunks_mut(CHUNK) {
+                let raw = &mut raw[..output.len()];
+                read_run(data, position, group.width, raw);
+                position += raw.len() * group.width;
 
-                group_values
-            })
-            .scale_value_by(
-                self.binary_scale_factor(),
-                self.decimal_scale_factor(),
-                self.reference_value(),
-            );
+                for (value, &raw) in output.iter_mut().zip(raw.iter()) {
+                    let signed = as_signed!(raw, 32, i32);
+                    *value = scaling.apply(signed.wrapping_add(reference) as f64);
+                }
+                if missing.any() {
+                    let threshold = missing.threshold(group.width);
+                    for (value, &raw) in output.iter_mut().zip(raw.iter()) {
+                        if raw >= threshold {
+                            *value = f64::NAN;
+                        }
+                    }
+                }
+            }
+        }
 
-        // `flat_map` can't report its length, so size the output from the header
-        // to avoid growing it by doubling. A bad count just skips the reservation.
-        let count = DataRepresentationSection::from_data(&self.data).data_point_count();
-        let mut values = Vec::new();
-        let _ = values.try_reserve_exact(count);
-        values.extend(scaled);
         Ok(values)
     }
 }
+
+/// Values unpacked at a time, small enough to stay in the L1 cache.
+const CHUNK: usize = 256;
 
 #[cfg(test)]
 mod tests {

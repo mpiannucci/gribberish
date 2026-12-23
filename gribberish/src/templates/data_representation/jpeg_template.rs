@@ -7,7 +7,10 @@ use crate::utils::read_f32_from_bytes;
 use crate::{
     error::GribberishError,
     templates::template::{Template, TemplateType},
-    utils::{extract_jpeg_data, iter::ScaleGribValueIterator, read_u16_from_bytes},
+    utils::{
+        alloc::try_filled, bits::bits_to_bytes, jpeg::extract_jpeg_data, read_u16_from_bytes,
+        scaling::Scaling,
+    },
 };
 
 pub struct JPEGDataRepresentationTemplate {
@@ -84,23 +87,25 @@ impl DataRepresentationTemplate<f64> for JPEGDataRepresentationTemplate {
     }
 
     fn unpack(&self, bits: &BitSlice<u8, Msb0>) -> Result<Vec<f64>, GribberishError> {
+        self.unpack_bytes(&bits_to_bytes(bits), 0)
+    }
+
+    fn unpack_bytes(&self, data: &[u8], grid_points: usize) -> Result<Vec<f64>, GribberishError> {
+        let count = DataRepresentationSection::from_data(&self.data).data_point_count();
         if self.bit_count() == 0 {
             // Constant field: all values equal the reference value
-            let count = DataRepresentationSection::from_data(&self.data).data_point_count();
-            return Ok(vec![self.reference_value() as f64; count]);
+            return try_filled(self.reference_value() as f64, count, grid_points);
         }
 
-        let bytes: Vec<u8> = bits.to_bitvec().into();
-
-        let output_value: Vec<f64> = extract_jpeg_data(&bytes)?
-            .into_iter()
-            .scale_value_by(
+        extract_jpeg_data(
+            data,
+            count.max(grid_points),
+            grid_points,
+            Scaling::new(
                 self.binary_scale_factor(),
                 self.decimal_scale_factor(),
                 self.reference_value(),
-            )
-            .collect();
-
-        Ok(output_value)
+            ),
+        )
     }
 }

@@ -1,13 +1,9 @@
 use super::grib_section::GribSection;
-use crate::utils::read_u64_from_bytes;
+use crate::utils::{read_u64_from_bytes, read_u8_from_bytes};
 use gribberish_macros::{DisplayDescription, FromValue};
-use std::str;
 
 fn validate_indicator_section(data: &[u8]) -> bool {
-    match str::from_utf8(&data[0..4]) {
-        Ok(s) => s == "GRIB",
-        _ => false,
-    }
+    data.starts_with(b"GRIB")
 }
 
 #[repr(u8)]
@@ -32,23 +28,23 @@ impl<'a> IndicatorSection<'a> {
     }
 
     pub fn is_indicator_section(data: &[u8], offset: usize) -> bool {
-        validate_indicator_section(&data[offset..offset + 4])
+        data.get(offset..).is_some_and(validate_indicator_section)
     }
 
     pub fn valid(&self) -> bool {
-        validate_indicator_section(&self.data[0..4])
+        validate_indicator_section(self.data)
     }
 
     pub fn discipline_value(&self) -> u8 {
-        self.data[6]
+        read_u8_from_bytes(self.data, 6).unwrap_or(u8::MAX)
     }
 
     pub fn discipline(&self) -> Discipline {
-        self.data[6].into()
+        read_u8_from_bytes(self.data, 6).unwrap_or(u8::MAX).into()
     }
 
     pub fn edition(&self) -> u8 {
-        self.data[7]
+        read_u8_from_bytes(self.data, 7).unwrap_or(u8::MAX)
     }
 
     pub fn total_length(&self) -> u64 {

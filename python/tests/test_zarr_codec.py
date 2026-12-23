@@ -252,3 +252,63 @@ async def test_decode_chained_array_array_codec():
 
     kelvin = parse_grib_array(raw_data, 0).reshape(1059, 1799)
     np.testing.assert_allclose(data, kelvin - 273.15)
+
+
+def _claim_many_points(message: bytes) -> bytes:
+    """Rewrite a GRIB2 message's grid to claim close to the most points it can."""
+    raw = bytearray(message)
+    offset = 16
+    while raw[offset + 4] != 3:
+        offset += int.from_bytes(raw[offset : offset + 4], "big")
+    raw[offset + 6 : offset + 10] = (4_000_000_000).to_bytes(4, "big")
+    raw[offset + 30 : offset + 34] = (4_000_000_000).to_bytes(4, "big")
+    raw[offset + 34 : offset + 38] = (1).to_bytes(4, "big")
+    return bytes(raw)
+
+
+@pytest.mark.parametrize("var", ["TMP", "latitude", "longitude"])
+async def test_oversized_message_is_rejected_before_decoding(var):
+    """A message that does not fill its chunk must not be expanded first: these few
+    bytes claim 32 GB of values."""
+    from zarr.core.buffer import default_buffer_prototype
+
+    from gribberish.zarr.codec import GribberishCodec
+
+    raw = _claim_many_points((TEST_DATA / "20260915-12-sprd-f01-63.grib2").read_bytes())
+
+    array = zarr.create_array(
+        zarr.storage.MemoryStore(),
+        shape=(10, 10),
+        chunks=(10, 10),
+        dtype="float64",
+        compressors=(),
+        serializer=GribberishCodec(var=var),
+    )
+    await array.store.set("c/0/0", default_buffer_prototype().buffer.from_bytes(raw))
+
+    with pytest.raises(ValueError, match="4000000000"):
+        array[:]
+
+
+def test_parse_grib_array_expected_len():
+    from gribberish import parse_grib_array
+
+    raw = (TEST_DATA / "mrms_qpe01h_png8_subarea.grib2").read_bytes()
+    values = parse_grib_array(raw, 0)
+
+    np.testing.assert_array_equal(
+        parse_grib_array(raw, 0, expected_len=values.size), values
+    )
+    with pytest.raises(ValueError, match="grid points"):
+        parse_grib_array(raw, 0, expected_len=values.size + 1)
+
+
+def test_message_data_from_an_offset():
+    """A message keeps only its own bytes, wherever in the file it was."""
+    from gribberish import parse_grib_array, parse_grib_message
+
+    first = (TEST_DATA / "20260915-12-sprd-f01-63.grib2").read_bytes()
+    second = (TEST_DATA / "mrms_qpe01h_png8_subarea.grib2").read_bytes()
+
+    message = parse_grib_message(first + second, len(first))
+    np.testing.assert_array_equal(message.data(), parse_grib_array(second, 0))

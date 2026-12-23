@@ -1,964 +1,678 @@
-use bitflags::bitflags;
-use std::collections::VecDeque;
+//! Pure Rust decoder for CCSDS 121.0-B lossless compression (GRIB2 template 5.42).
+//!
+//! The coding is described in CCSDS 121.0-B-3; the handling of the options the standard
+//! leaves open follows libaec, which is what the producers of GRIB files encode with.
+//!
+//! The input is a sequence of reference sample intervals (RSIs) of up to `rsi` blocks,
+//! each block holding `block_size` samples coded with whichever option suited it best.
+//! When the preprocessor is on, the first sample of each interval is stored outright and
+//! the rest are prediction errors relative to the sample before.
 
+use bitflags::bitflags;
+
+use super::alloc::try_zeroed;
+use super::bits::{load_be_u64, read_bits, read_run};
+use super::scaling::Scaling;
 use crate::error::GribberishError;
 
-const ROS: u32 = 5;
-/**
-Size of the second extension table.
-*/
-const SE_TABLE_SIZE: usize = 90;
-
 bitflags! {
-    /// Represents a set of flags.
+    /// Compression options mask, as defined by libaec.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct Flags: u8 {
-        /**
-        Whether the data is signed or not.
-         */
+        /// Samples are signed
         const AEC_DATA_SIGNED = 0b0000_0001;
-        /**
-        Whether to use 3-byte alignment (for data above 16 bits but below 24)
-        */
-        const AEC_DATA_3BYTE = 0b0000_0010;
-        /**
-        Whether to use MSB alignment.
-        */
-        const AEC_DATA_MSB = 0b0000_0100;
-        /**
-        Whether to use preprocessor.
-        */
+        /// The preprocessor was applied
         const AEC_DATA_PREPROCESS = 0b0000_1000;
-        /**
-        Whether to use restricted set of code options.
-        */
+        /// Samples of 4 bits or less use the restricted set of code options
         const AEC_RESTRICTED =  0b0001_0000;
-        /**
-        Whether to pad RSI to byte boundary.
-        */
+        /// Each reference sample interval is padded to a byte boundary
         const AEC_PAD_RSI =  0b0010_0000;
-        /**
-        Whether to not enforce standard regarding legal block sizes.
-        */
-        const AEC_NOT_ENFORCE =  0b0100_0000;
-        // The source may set any bits
+        // The others describe the layout of decoded samples in memory, or relax
+        // checks on the encoder's parameters. The source may set any bits.
         const _ = !0;
     }
 }
 
-/**
- * Implementation of the internal state of the CCSDS decoder. Heavily inspired by the libaec implementation,
- * and designed to work with ecmwf grib files.
- */
-#[derive(Debug)]
-pub struct InternalState {
-    pub bits_per_sample: usize,
-    pub block_size: u32,
-    pub flags: Flags,
-    pub next_in: VecDeque<u8>,
-    pub next_out: Vec<u8>,
-    pub avail_in: usize,
-    pub avail_out: usize,
-    pub total_in: usize,
-    #[allow(dead_code)]
-    pub total_out: usize,
+/// A run of this many zero blocks code stands for "remainder of segment".
+const REMAINDER_OF_SEGMENT: u32 = 5;
+/// Zero-block runs never cross a segment of this many blocks.
+const SEGMENT_BLOCKS: usize = 64;
+/// Longest block the one-byte block size field can describe.
+const MAX_BLOCK_SIZE: usize = 256;
 
-    /** First not yet flushed byte in rsi_buffer */
-    flush_start: usize,
-    /** Bit pointer to the next unused bit in accumulator */
-    bitp: usize,
-    /** Accumulator for currently used bit sequence */
-    acc: u64,
-    /** Last fundamental sequence in accumulator */
-    fs: u32,
-    /** Option ID */
-    id: u32,
-    /** Bit length of code option identification key */
-    id_len: usize,
-    /** Table maps IDs to states */
-    id_table: Vec<Mode>,
-    /** Maximum integer for post-processing */
-    xmax: u32,
-    /** Minimum integer for post-processing */
-    xmin: u32,
-    /** True if postprocessor has to be used */
-    pp: bool,
-    /** Storage size of samples in bytes */
-    bytes_per_sample: usize,
-    /** Length of output block in bytes */
-    out_blklen: usize,
-    /** Length of uncompressed input block */
-    in_blklen: usize,
-    /** Block size minus reference sample if present */
-    encoded_block_size: u32,
-
-    offsets: Option<Vec<usize>>,
-    sample_counter: u32,
-    mode: Mode,
-
-    /** Table for decoding second extension option */
-    se_table: [i32; 2 * (SE_TABLE_SIZE + 1)],
-
-    /** RSI in bytes */
-    rsi_size: usize,
-    reff: usize,
-    /** Last output for post-processing */
-    last_out: i32,
-
-    /** Current position of output in rsi_buffer */
-    rsip: usize,
-    /** Reference sample interval, number of blocks between consecutive reference samples */
-    rsi: u32,
-    /** RSI buffer */
-    rsi_buffer: Vec<u32>,
-}
-
-#[derive(Debug, Clone)]
-enum Mode {
-    LowEntropy,
-    LowEntropyRef,
-    ZeroBlock,
-    ZeroOutput,
-    SE,
-    SEIncremental,
-    Uncomp,
-    Split,
-    Id,
-    NextCds,
-    UncompCopy,
-    SplitFs,
-    SplitOutput,
-}
-
-enum DecodeStatus {
-    Continue,
-    Exit,
-    Error(String),
-}
-
-impl InternalState {
-    pub fn new(
-        bits_per_sample: usize,
-        block_size: u32,
-        rsi: u32,
-        flags: Flags,
-        out_length: usize,
-        data: Vec<u8>,
-    ) -> Result<InternalState, String> {
-        let next_out = Vec::new();
-        let next_in = data.iter().copied().collect::<VecDeque<_>>();
-        let avail_in = data.len();
-        let avail_out = out_length;
-        let total_in = 0;
-        let total_out = 0;
-
-        if bits_per_sample > 32 || bits_per_sample == 0 {
-            return Err("Invalid bits_per_sample".into());
+/// Sample pairs of the second extension option, indexed by their code number.
+const SECOND_EXTENSION: [(u32, u32); 91] = {
+    let mut table = [(0, 0); 91];
+    let mut index = 0;
+    let mut sum = 0;
+    while sum < 13 {
+        let mut second = 0;
+        while second <= sum {
+            table[index] = (sum - second, second);
+            index += 1;
+            second += 1;
         }
-        let (bytes_per_sample, id_len) = match bits_per_sample {
-            25..=32 => (4, 5),
-            17..=24 => (
-                if flags.intersects(Flags::AEC_DATA_3BYTE) {
-                    3
-                } else {
-                    4
-                },
-                5,
-            ),
-            9..=16 => (2, 4),
-            5..=8 => (1, 3),
-            4 => (1, 2),
-            2..=3 => (1, 1),
-            _ => return Err("Invalid bits_per_sample".into()),
-        };
-        let out_blklen = block_size * bytes_per_sample as u32;
-        let (xmin, xmax) = if flags.intersects(Flags::AEC_DATA_SIGNED) {
-            let xmax = ((1i64 << (bits_per_sample - 1)) - 1) as u32;
-            (!xmax, xmax)
-        } else {
-            (0, ((1u64 << bits_per_sample) - 1) as u32)
-        };
-        let modi = (1u64 << id_len) as usize;
-        let mut id_table = vec![Mode::Split; modi];
-        id_table[0] = Mode::LowEntropy;
-        id_table[modi - 1] = Mode::Uncomp;
-        let rsi_size = rsi * block_size;
-        let pp = flags.intersects(Flags::AEC_DATA_PREPROCESS);
-        let reff: usize = if pp { 1 } else { 0 };
-        let encoded_block_size: u32 = block_size - reff as u32;
-        let rsi_buffer: Vec<u32> = vec![0; rsi_size as usize];
-        let in_blklen: usize = ((block_size as usize) * bits_per_sample + id_len) / 8 + 16;
+        sum += 1;
+    }
+    table
+};
 
-        Ok(Self {
+fn error(message: impl Into<String>) -> GribberishError {
+    GribberishError::MessageError(format!("CCSDS decoding failed: {}", message.into()))
+}
+
+/// Compression parameters from section 5.
+#[derive(Clone, Copy, Debug)]
+pub struct Parameters {
+    pub bits_per_sample: usize,
+    pub block_size: usize,
+    /// Reference sample interval, in blocks
+    pub rsi: usize,
+    pub options: u8,
+}
+
+impl Parameters {
+    /// Reject values no encoder produces, which neither decoder can cope with.
+    pub fn validate(&self) -> Result<(), GribberishError> {
+        let Parameters {
             bits_per_sample,
             block_size,
-            id_len,
-            flags,
-            next_in,
-            next_out,
-            avail_in,
-            avail_out,
-            total_in,
-            total_out,
             rsi,
-            rsip: 0,
-            rsi_buffer,
-            rsi_size: rsi_size as usize,
-            flush_start: 0,
-            bitp: 0,
-            acc: 0,
-            fs: 0,
-            id: 0,
-            reff,
-            id_table,
-            xmax,
-            xmin,
-            pp: flags.intersects(Flags::AEC_DATA_PREPROCESS),
-            bytes_per_sample,
-            out_blklen: out_blklen as usize,
-            in_blklen,
-            encoded_block_size,
-            offsets: None,
-            sample_counter: 0,
-            mode: Mode::Id,
-            se_table: create_se_table(),
-            last_out: 0,
+            ..
+        } = *self;
+        if !(1..=32).contains(&bits_per_sample) {
+            return Err(error(format!("invalid sample size {bits_per_sample}")));
+        }
+        // The second extension option codes samples in pairs.
+        if block_size == 0 || block_size % 2 != 0 || block_size > MAX_BLOCK_SIZE {
+            return Err(error(format!("invalid block size {block_size}")));
+        }
+        if rsi == 0 {
+            return Err(error("invalid reference sample interval 0"));
+        }
+        Ok(())
+    }
+}
+
+/// Decode up to `count` samples and scale them. Fewer are returned if the input ends
+/// early. The result has room for `capacity` values.
+pub fn extract_ccsds_data(
+    data: &[u8],
+    parameters: Parameters,
+    count: usize,
+    capacity: usize,
+    scaling: Scaling,
+) -> Result<Vec<f64>, GribberishError> {
+    let mut decoder = Decoder::new(data, parameters)?;
+    // Even a block of nothing but zeros takes a few bits, and one code covers at most a
+    // segment, which bounds how much a payload can expand to.
+    let most = data
+        .len()
+        .saturating_mul(8)
+        .saturating_mul(SEGMENT_BLOCKS * parameters.block_size);
+    let count = count.min(most);
+    let mut values = try_zeroed(count, capacity)?;
+    let decoded = decoder.decode(&mut values, scaling)?;
+    values.truncate(decoded);
+    Ok(values)
+}
+
+/// Reads codes from a bit stream. Reads past the end yield zeros and leave the position
+/// beyond the end, which is checked once per block.
+struct BitStream<'a> {
+    data: &'a [u8],
+    position: usize,
+    end: usize,
+}
+
+impl BitStream<'_> {
+    #[inline(always)]
+    fn get(&mut self, width: usize) -> u32 {
+        let value = read_bits(self.data, self.position, width);
+        self.position += width;
+        value
+    }
+
+    #[inline(always)]
+    fn overrun(&self) -> bool {
+        self.position > self.end
+    }
+
+    /// The next bits, most significant first. At least 57 of them are real; the rest,
+    /// and any past the end of the input, are zero.
+    #[inline(always)]
+    fn peek(&self, position: usize) -> u64 {
+        load_be_u64(self.data, position >> 3) << (position & 7)
+    }
+
+    /// Read one fundamental sequence per output: a count of zeros ended by a one.
+    /// Returns false if the input ends first.
+    #[inline(always)]
+    fn fundamental_sequences(&mut self, mut store: impl FnMut(usize, u32), count: usize) -> bool {
+        // `window` holds the bits from `position` on, shifted left as they are used, so
+        // a set bit is always a real one.
+        let mut position = self.position;
+        let mut window = self.peek(position);
+        for index in 0..count {
+            let mut zeros = 0u32;
+            while window == 0 {
+                // No more ones among the bits loaded: reload from the first unused bit,
+                // and step over whole windows of zeros.
+                window = self.peek(position);
+                if window == 0 {
+                    if position >= self.end {
+                        return false;
+                    }
+                    let usable = 64 - (position & 7);
+                    zeros = u32::saturating_add(zeros, usable as u32);
+                    position += usable;
+                    window = self.peek(position);
+                }
+            }
+            let run = window.leading_zeros();
+            window = window << run << 1;
+            position += run as usize + 1;
+            store(index, zeros.saturating_add(run));
+        }
+        self.position = position;
+        true
+    }
+}
+
+struct Decoder<'a> {
+    input: BitStream<'a>,
+    parameters: Parameters,
+    flags: Flags,
+    id_bits: usize,
+}
+
+/// How a block's samples were obtained.
+enum Block {
+    /// This many samples are in the buffer
+    Samples(usize),
+    /// This many whole blocks of zeros
+    Zeros(usize),
+}
+
+impl<'a> Decoder<'a> {
+    fn new(data: &'a [u8], parameters: Parameters) -> Result<Self, GribberishError> {
+        let Parameters {
+            bits_per_sample,
+            options,
+            ..
+        } = parameters;
+        parameters.validate()?;
+        let flags = Flags::from_bits_retain(options);
+        let id_bits = match bits_per_sample {
+            1..=2 if flags.contains(Flags::AEC_RESTRICTED) => 1,
+            3..=4 if flags.contains(Flags::AEC_RESTRICTED) => 2,
+            5..=8 if flags.contains(Flags::AEC_RESTRICTED) => {
+                return Err(error(
+                    "restricted code options need samples of 4 bits or less",
+                ))
+            }
+            1..=8 => 3,
+            9..=16 => 4,
+            _ => 5,
+        };
+        if data.len() > usize::MAX / 16 {
+            return Err(error("input too large"));
+        }
+
+        Ok(Decoder {
+            input: BitStream {
+                data,
+                position: 0,
+                end: data.len() * 8,
+            },
+            parameters,
+            flags,
+            id_bits,
         })
     }
 
-    fn run(&mut self) -> DecodeStatus {
-        match self.mode {
-            Mode::Id => self.run_id(),
-            Mode::LowEntropy => self.run_low_entropy(),
-            Mode::LowEntropyRef => self.run_low_entropy_ref(),
-            Mode::ZeroBlock => self.run_zero_block(),
-            Mode::ZeroOutput => self.run_zero_output(),
-            Mode::Uncomp => self.run_uncomp(),
-            Mode::UncompCopy => self.run_uncomp_copy(),
-            Mode::SE => self.run_se(),
-            Mode::SEIncremental => self.run_se_decode(),
-            Mode::Split => self.run_split(),
-            Mode::SplitFs => self.run_split_fs(),
-            Mode::SplitOutput => self.run_split_output(),
-            Mode::NextCds => self.run_next_cds(),
-        }
-    }
+    /// Fill `output`, returning how many samples the input held.
+    fn decode(&mut self, output: &mut [f64], scaling: Scaling) -> Result<usize, GribberishError> {
+        let Parameters {
+            bits_per_sample,
+            block_size,
+            rsi,
+            ..
+        } = self.parameters;
+        let preprocessed = self.flags.contains(Flags::AEC_DATA_PREPROCESS);
+        let signed = self.flags.contains(Flags::AEC_DATA_SIGNED);
+        let mut predictor = Predictor::new(bits_per_sample, signed);
+        // Samples come out as they would be stored in one, two or four bytes.
+        let storage_mask = match bits_per_sample {
+            ..=8 => u8::MAX as u32,
+            9..=16 => u16::MAX as u32,
+            _ => u32::MAX,
+        };
 
-    fn put_bytes(&mut self, data: u32) {
-        for i in 0..self.bytes_per_sample {
-            if self.flags.intersects(Flags::AEC_DATA_MSB) {
-                self.next_out
-                    .push((data >> (8 * (self.bytes_per_sample - i - 1))) as u8);
-            } else {
-                self.next_out.push((data >> (8 * i)) as u8);
-            }
-        }
-    }
+        let mut buffer = [0u32; MAX_BLOCK_SIZE];
+        let mut low = [0u32; MAX_BLOCK_SIZE];
+        let mut decoded = 0;
+        while decoded < output.len() {
+            let mut block = 0;
+            while block < rsi && decoded < output.len() {
+                let wanted = (output.len() - decoded).min(block_size);
+                let has_reference = preprocessed && block == 0;
+                let samples = &mut buffer[..block_size];
+                let Some(kind) = self.block(samples, &mut low, wanted, has_reference, block)?
+                else {
+                    return Ok(decoded);
+                };
 
-    // Generic flush method that handles all byte orders
-    pub fn flush_kind(&mut self) {
-        let flush_end = self.rsip;
-
-        if self.pp {
-            // Handle preprocessed data
-            if self.flush_start == 0 && self.rsip > 0 {
-                self.last_out = self.rsi_buffer[0].try_into().unwrap();
-
-                // Handle signed data
-                if self.flags.intersects(Flags::AEC_DATA_SIGNED) {
-                    let m = 1u32 << (self.bits_per_sample - 1);
-                    let m2: i32 = m.try_into().unwrap();
-                    self.last_out = (self.last_out ^ m2) - m2;
-                }
-
-                // byte_order.put_bytes(self.last_out.try_into().unwrap(), &mut self.next_out);
-                self.put_bytes(self.last_out.try_into().unwrap());
-                self.flush_start += 1;
-            }
-
-            let mut data: u32 = self.last_out as u32;
-            let xmax: u32 = self.xmax;
-
-            if self.xmin == 0 {
-                // Handle unsigned case
-                let med = self.xmax / 2 + 1;
-
-                for i in self.flush_start..flush_end {
-                    let d = self.rsi_buffer[i];
-                    let half_d = (d >> 1) + (d & 1);
-                    let mask = if (data & med) == 0 { 0 } else { xmax };
-
-                    if half_d <= (mask ^ data) {
-                        // Use wrapping_sub for intentional bit manipulation:
-                        // When d & 1 == 0: creates mask 0xFFFFFFFF
-                        // When d & 1 == 1: creates mask 0x00000000
-                        data = data.wrapping_add((d >> 1) ^ (!(d & 1).wrapping_sub(1)));
-                    } else {
-                        data = mask ^ d;
-                    };
-
-                    // byte_order.put_bytes(data, &mut self.next_out);
-                    self.put_bytes(data);
-                }
-                self.last_out = data as i32;
-            } else {
-                // Handle signed case
-                for i in self.flush_start..flush_end {
-                    let d = self.rsi_buffer[i];
-                    let half_d = (d >> 1) + (d & 1);
-                    if (data as i32) < 0 {
-                        if half_d <= xmax + data + 1 {
-                            // Use wrapping operations for intentional bit manipulation
-                            data = data.wrapping_add((d >> 1) ^ (!(d & 1).wrapping_sub(1)))
-                        } else {
-                            data = d - xmax - 1;
+                match kind {
+                    Block::Samples(count) => {
+                        let samples = &mut samples[..count];
+                        if preprocessed {
+                            predictor.undo(samples, has_reference);
                         }
-                    } else if half_d <= xmax - data {
-                        // Use wrapping operations for intentional bit manipulation
-                        data = data.wrapping_add((d >> 1) ^ (!(d & 1).wrapping_sub(1)))
-                    } else {
-                        data = xmax - d;
-                    };
-
-                    // byte_order.put_bytes(data, &mut self.next_out);
-                    self.put_bytes(data);
+                        for (value, &sample) in output[decoded..].iter_mut().zip(samples.iter()) {
+                            *value = scaling.apply((sample & storage_mask) as f64);
+                        }
+                        decoded += count;
+                        block += 1;
+                    }
+                    Block::Zeros(blocks) => {
+                        // An error of zero repeats the sample before.
+                        let sample = if preprocessed {
+                            if has_reference {
+                                predictor.undo(&mut samples[..1], true);
+                            }
+                            predictor.previous
+                        } else {
+                            0
+                        };
+                        let count = (blocks * block_size).min(output.len() - decoded);
+                        output[decoded..][..count]
+                            .fill(scaling.apply((sample & storage_mask) as f64));
+                        decoded += count;
+                        block += blocks;
+                    }
                 }
-                self.last_out = data as i32;
             }
-        } else {
-            // Handle non-preprocessed data
-            for i in self.flush_start..flush_end {
-                let bp = self.rsi_buffer[i];
-                // byte_order.put_bytes(bp, &mut self.next_out);
-                self.put_bytes(bp);
+            if self.flags.contains(Flags::AEC_PAD_RSI) {
+                self.input.position = self.input.position.next_multiple_of(8);
             }
         }
-
-        self.flush_start = self.rsip;
+        Ok(decoded)
     }
 
-    fn buffer_space(&self) -> bool {
-        self.avail_in >= self.in_blklen && self.avail_out >= self.out_blklen
-    }
+    /// Decode one coded data set into `samples`, or return `None` if the input ends
+    /// before the `wanted` samples of it.
+    #[inline(always)]
+    fn block(
+        &mut self,
+        samples: &mut [u32],
+        low: &mut [u32; MAX_BLOCK_SIZE],
+        wanted: usize,
+        has_reference: bool,
+        block: usize,
+    ) -> Result<Option<Block>, GribberishError> {
+        let Parameters {
+            bits_per_sample,
+            block_size,
+            rsi,
+            ..
+        } = self.parameters;
+        let input = &mut self.input;
+        let coded = has_reference as usize;
 
-    fn bits_get(&mut self, n: usize) -> u32 {
-        ((self.acc >> (self.bitp - n)) & (u64::MAX >> (64 - n))) as u32
-    }
-
-    fn bits_ask(&mut self, n: usize) -> bool {
-        while self.bitp < n {
-            if !self.ask() {
-                return false;
+        let id = input.get(self.id_bits);
+        let complete = if id == 0 {
+            // Low entropy: one more bit selects the option.
+            let second_extension = input.get(1) == 1;
+            if has_reference {
+                samples[0] = input.get(bits_per_sample);
             }
-        }
-        true
-    }
-
-    fn bits_drop(&mut self, n: usize) {
-        self.bitp -= n;
-    }
-
-    fn fs_drop(&mut self) {
-        self.fs = 0;
-        self.bitp -= 1;
-    }
-
-    fn ask(&mut self) -> bool {
-        if self.avail_in == 0 {
-            return false;
-        }
-        self.avail_in -= 1;
-        let actual_next_in: u64 = self.next_in.pop_front().unwrap().into();
-        self.acc <<= 8;
-        self.acc |= actual_next_in;
-        self.bitp += 8;
-        true
-    }
-
-    fn fs_ask(&mut self) -> bool {
-        if !self.bits_ask(1) {
-            return false;
-        }
-        while (self.acc & (1u64 << (self.bitp - 1))) == 0 {
-            if self.bitp == 1 && !self.ask() {
-                return false;
+            if input.overrun() {
+                return Ok(None);
             }
-            self.fs += 1;
-            self.bitp -= 1;
-        }
-        true
-    }
-
-    fn rsi_used_size(&self) -> usize {
-        self.rsip
-    }
-
-    fn copysample(&mut self) -> bool {
-        if !self.bits_ask(self.bits_per_sample) || self.avail_out < self.bytes_per_sample {
-            return false;
-        }
-        let sample = self.bits_get(self.bits_per_sample);
-        self.put_sample(sample);
-        self.bits_drop(self.bits_per_sample);
-        true
-    }
-
-    fn put_sample(&mut self, sample: u32) {
-        self.rsi_buffer[self.rsip] = sample;
-        self.rsip += 1;
-        self.avail_out -= self.bytes_per_sample;
-    }
-
-    fn put_sample_signed(&mut self, sample: i32) {
-        self.rsi_buffer[self.rsip] = sample as u32;
-        self.rsip += 1;
-        self.avail_out -= self.bytes_per_sample;
-    }
-
-    fn direct_get_fs(&mut self) -> u32 {
-        let mut fs: u32 = 0;
-        if self.bitp > 0 {
-            self.acc &= u64::MAX >> (64 - self.bitp);
-        } else {
-            self.acc = 0;
-        }
-        while self.acc == 0 {
-            if self.avail_in < 7 {
-                return 0;
-            }
-            self.direct_drain(7);
-            fs += self.bitp as u32;
-            self.bitp = 56;
-        }
-        let i = 63 - self.acc.leading_zeros() as usize;
-        fs += (self.bitp - i - 1) as u32;
-        self.bitp = i;
-        fs
-    }
-
-    fn direct_drain(&mut self, b: usize) {
-        let mut shift = b * 8;
-        let mut acc = self.acc << shift;
-        let drained = self.next_in.drain(..b);
-
-        for byte in drained {
-            shift -= 8;
-            acc |= (byte as u64) << shift;
-        }
-
-        self.acc = acc;
-        self.avail_in -= b;
-    }
-
-    pub fn direct_get(&mut self, n: usize) -> u32 {
-        // Read n bits directly from input
-        if self.bitp < n {
-            let b = (63 - self.bitp) >> 3;
-
-            self.direct_drain(b);
-
-            self.bitp += b << 3;
-        }
-        self.bitp -= n;
-
-        ((self.acc >> self.bitp) & (u64::MAX >> (64 - n as u64))) as u32
-    }
-
-    fn run_id(&mut self) -> DecodeStatus {
-        if self.avail_in >= self.in_blklen {
-            self.id = self.direct_get(self.id_len);
-        } else {
-            if !self.bits_ask(self.id_len) {
-                self.mode = Mode::Id;
-                return DecodeStatus::Exit;
-            }
-            self.id = self.bits_get(self.id_len);
-            self.bits_drop(self.id_len);
-        }
-
-        self.mode = self.id_table[self.id as usize].clone();
-        DecodeStatus::Continue
-    }
-
-    fn run_low_entropy_ref(&mut self) -> DecodeStatus {
-        if self.reff != 0 && !self.copysample() {
-            return DecodeStatus::Exit;
-        }
-
-        if self.id == 1 {
-            self.mode = Mode::SE;
-        } else {
-            self.mode = Mode::ZeroBlock;
-        }
-        DecodeStatus::Continue
-    }
-
-    fn run_low_entropy(&mut self) -> DecodeStatus {
-        if !self.bits_ask(1) {
-            return DecodeStatus::Exit;
-        }
-        self.id = self.bits_get(1);
-        self.bits_drop(1);
-        self.mode = Mode::LowEntropyRef;
-        DecodeStatus::Continue
-    }
-
-    fn run_zero_output(&mut self) -> DecodeStatus {
-        loop {
-            if self.avail_out < self.bytes_per_sample {
-                return DecodeStatus::Exit;
-            }
-            self.put_sample(0);
-            self.sample_counter -= 1;
-            if self.sample_counter == 0 {
-                break;
-            }
-        }
-        self.mode = Mode::NextCds;
-        DecodeStatus::Continue
-    }
-
-    fn run_zero_block(&mut self) -> DecodeStatus {
-        if !self.fs_ask() {
-            return DecodeStatus::Exit;
-        }
-        let mut zero_blocks: u32 = self.fs + 1;
-        self.fs_drop();
-
-        if zero_blocks == ROS {
-            let b = (self.rsi_used_size() as i32) / self.block_size as i32;
-            zero_blocks = std::cmp::min(self.rsi as i32 - b, 64 - (b % 64)) as u32;
-        } else if zero_blocks > ROS {
-            zero_blocks -= 1;
-        }
-
-        let reff = self.reff as u32;
-
-        let zero_samples = (zero_blocks * self.block_size - reff) as usize;
-        if (self.rsi_size - self.rsi_used_size()) < zero_samples {
-            return DecodeStatus::Error(format!(
-                "Not enough space to write zero samples: size {} used {} needed {} blocks: {}",
-                self.rsi_size,
-                self.rsi_used_size(),
-                zero_samples,
-                zero_blocks
-            ));
-        }
-        let zero_bytes = zero_samples * self.bytes_per_sample;
-        if self.avail_out >= zero_bytes {
-            for _ in 0..zero_samples {
-                self.rsi_buffer[self.rsip] = 0;
-                self.rsip += 1;
-                self.avail_out -= self.bytes_per_sample;
-            }
-            self.mode = Mode::NextCds;
-        } else {
-            self.sample_counter = zero_samples as u32;
-            self.mode = Mode::ZeroOutput;
-        }
-        DecodeStatus::Continue
-    }
-
-    fn run_se(&mut self) -> DecodeStatus {
-        if self.buffer_space() {
-            // We have enough output buffer space
-            let mut i: u32 = self.reff as u32;
-
-            while i < self.block_size {
-                // Get the next value from input stream
-                let m = self.direct_get_fs();
-
-                // Validate m is within bounds
-                if m > SE_TABLE_SIZE as u32 {
-                    return DecodeStatus::Error(format!("SE table index out of bounds (se) {}", m));
+            if second_extension {
+                // Each code is a pair of samples; the reference sample, if there is one,
+                // displaces the first of the first pair.
+                let mut invalid = false;
+                let complete = input.fundamental_sequences(
+                    |pair, code| match SECOND_EXTENSION.get(code as usize) {
+                        Some(&(first, second)) => {
+                            if pair != 0 || !has_reference {
+                                samples[2 * pair] = first;
+                            }
+                            samples[2 * pair + 1] = second;
+                        }
+                        None => invalid = true,
+                    },
+                    wanted.div_ceil(2),
+                );
+                if invalid {
+                    return Err(error("invalid second extension code"));
                 }
-                let d1: i32 = (m as i32) - self.se_table[(2 * m + 1) as usize];
-
-                // Handle even-numbered samples
-                if (i & 1) == 0 {
-                    self.put_sample_signed(self.se_table[(2 * m) as usize] - d1);
-                    i += 1;
-                }
-
-                // Handle all samples
-                self.put_sample_signed(d1);
-                i += 1;
-            }
-
-            self.mode = Mode::NextCds;
-        } else {
-            // Not enough output buffer space, switch to incremental processing
-            self.sample_counter = self.reff as u32;
-            self.mode = Mode::SEIncremental;
-        }
-
-        DecodeStatus::Continue
-    }
-
-    fn run_se_decode(&mut self) -> DecodeStatus {
-        while self.sample_counter < self.block_size {
-            // Get next value from input stream
-            if !self.fs_ask() {
-                return DecodeStatus::Exit;
-            }
-
-            let m: i32 = self.fs as i32;
-
-            // Validate m is within bounds
-            if m > SE_TABLE_SIZE.try_into().unwrap() {
-                return DecodeStatus::Error(format!(
-                    "SE table index out of bounds (se_decode) {}",
-                    m
-                ));
-            }
-
-            let d1: i32 = m - self.se_table[(2 * m + 1) as usize];
-
-            // Handle even-numbered samples
-            if (self.sample_counter & 1) == 0 {
-                if self.avail_out < self.bytes_per_sample {
-                    return DecodeStatus::Exit;
-                }
-                self.put_sample_signed(self.se_table[(2 * m) as usize] - d1);
-                self.sample_counter += 1;
-            }
-
-            // Handle all samples
-            if self.avail_out < self.bytes_per_sample {
-                return DecodeStatus::Exit;
-            }
-            self.put_sample_signed(d1);
-            self.sample_counter += 1;
-            self.fs_drop();
-        }
-
-        self.mode = Mode::NextCds;
-        DecodeStatus::Continue
-    }
-
-    fn run_uncomp(&mut self) -> DecodeStatus {
-        if self.buffer_space() {
-            // We have enough output buffer space to process the entire block at once
-            for _ in 0..self.block_size {
-                self.rsi_buffer[self.rsip] = self.direct_get(self.bits_per_sample);
-                self.rsip += 1;
-            }
-            self.avail_out -= self.out_blklen;
-            self.mode = Mode::NextCds;
-        } else {
-            // Not enough output space, switch to incremental processing
-            self.sample_counter = self.block_size;
-            self.mode = Mode::UncompCopy;
-        }
-        DecodeStatus::Continue
-    }
-
-    // Add this method for incremental processing
-    fn run_uncomp_copy(&mut self) -> DecodeStatus {
-        loop {
-            if !self.copysample() {
-                return DecodeStatus::Exit;
-            }
-            self.sample_counter -= 1;
-            if self.sample_counter == 0 {
-                break;
-            }
-        }
-
-        self.mode = Mode::NextCds;
-        DecodeStatus::Continue
-    }
-
-    fn run_split(&mut self) -> DecodeStatus {
-        if self.buffer_space() {
-            // Process entire block at once when we have enough buffer space
-            let k: i32 = (self.id as i32) - 1;
-            let binary_part = ((k as usize) * self.encoded_block_size as usize) / 8 + 9;
-
-            // Handle reference sample if needed
-            if self.reff != 0 {
-                self.rsi_buffer[self.rsip] = self.direct_get(self.bits_per_sample);
-                self.rsip += 1;
-            }
-
-            // First pass: get fundamental sequence values
-            for i in 0..self.encoded_block_size {
-                self.rsi_buffer[self.rsip + i as usize] = self.direct_get_fs() << k;
-            }
-
-            // Second pass: add remainder bits if k > 0
-            if k != 0 {
-                if self.avail_in < binary_part {
-                    return DecodeStatus::Error("Insufficient input for binary part".into());
-                }
-
-                for _ in 0..self.encoded_block_size {
-                    self.rsi_buffer[self.rsip] += self.direct_get(k as usize);
-                    self.rsip += 1;
-                }
+                complete
             } else {
-                // No remainder bits, just copy base values
-                self.rsip += self.encoded_block_size as usize;
+                let mut code = 0;
+                if !input.fundamental_sequences(|_, zeros| code = zeros, 1) {
+                    return Ok(None);
+                }
+                let blocks = match code.saturating_add(1) {
+                    REMAINDER_OF_SEGMENT => {
+                        (rsi - block).min(SEGMENT_BLOCKS - block % SEGMENT_BLOCKS)
+                    }
+                    blocks if blocks > REMAINDER_OF_SEGMENT => blocks as usize - 1,
+                    blocks => blocks as usize,
+                };
+                if blocks > rsi - block {
+                    return Err(error("zero blocks run past the reference sample interval"));
+                }
+                return Ok(Some(Block::Zeros(blocks)));
             }
-
-            self.avail_out -= self.out_blklen;
-            self.mode = Mode::NextCds;
+        } else if id == (1 << self.id_bits) - 1 {
+            // Uncompressed
+            read_run(
+                input.data,
+                input.position,
+                bits_per_sample,
+                &mut samples[..wanted],
+            );
+            input.position += wanted * bits_per_sample;
+            true
         } else {
-            if (self.reff != 0) && !self.copysample() {
-                return DecodeStatus::Exit;
+            // Sample splitting: the high parts of every sample as fundamental sequences,
+            // then `k` low bits of each.
+            let k = id - 1;
+            if has_reference {
+                samples[0] = input.get(bits_per_sample);
             }
-            self.sample_counter = 0;
-            self.mode = Mode::SplitFs;
-        }
-
-        DecodeStatus::Continue
-    }
-
-    fn run_split_fs(&mut self) -> DecodeStatus {
-        let k = self.id - 1;
-
-        loop {
-            // Get fundamental sequence value
-            if !self.fs_ask() {
-                return DecodeStatus::Exit;
-            }
-            // Store base value
-            self.rsi_buffer[self.rsip + self.sample_counter as usize] = self.fs << k;
-            self.fs_drop();
-            self.sample_counter += 1;
-            // Break when we've processed all samples in the block
-            if self.sample_counter >= self.encoded_block_size {
-                break;
-            }
-        }
-
-        self.sample_counter = 0;
-        self.mode = Mode::SplitOutput;
-        DecodeStatus::Continue
-    }
-
-    fn run_split_output(&mut self) -> DecodeStatus {
-        let k = self.id - 1;
-        loop {
-            // Check if we have enough output space
-            if !self.bits_ask(k as usize) || self.avail_out < self.bytes_per_sample {
-                return DecodeStatus::Exit;
-            }
-
-            // Get remainder bits if k > 0
-            if k != 0 {
-                self.rsi_buffer[self.rsip] += self.bits_get(k as usize);
-                self.rsip += 1;
+            let samples = &mut samples[coded..block_size];
+            // Without low bits nothing follows the high parts, so stop as soon as
+            // possible in the last block.
+            let high_parts = if k == 0 {
+                wanted - coded
             } else {
-                self.rsip += 1;
+                samples.len()
+            };
+            let complete =
+                input.fundamental_sequences(|index, high| samples[index] = high << k, high_parts);
+            if complete && k != 0 {
+                let wanted = wanted - coded;
+                let low = &mut low[..wanted];
+                read_run(input.data, input.position, k as usize, low);
+                input.position += wanted * k as usize;
+                for (sample, &low) in samples.iter_mut().zip(low.iter()) {
+                    *sample |= low;
+                }
             }
-            self.avail_out -= self.bytes_per_sample;
-            self.bits_drop(k as usize);
-            self.sample_counter += 1;
-            // Break when we've processed all samples in the block
-            if self.sample_counter >= self.encoded_block_size {
-                break;
-            }
-        }
+            complete
+        };
 
-        self.mode = Mode::NextCds;
-        DecodeStatus::Continue
+        Ok((complete && !input.overrun()).then_some(Block::Samples(wanted)))
+    }
+}
+
+/// Undoes the unit-delay predictor and prediction error mapping.
+struct Predictor {
+    previous: u32,
+    max: u32,
+    sign_bit: u32,
+    signed: bool,
+}
+
+impl Predictor {
+    fn new(bits_per_sample: usize, signed: bool) -> Self {
+        let all_ones = u32::MAX >> (32 - bits_per_sample);
+        Predictor {
+            previous: 0,
+            max: if signed { all_ones >> 1 } else { all_ones },
+            sign_bit: 1 << (bits_per_sample - 1),
+            signed,
+        }
     }
 
-    fn run_next_cds(&mut self) -> DecodeStatus {
-        // If we're tracking offsets and we've reached the RSI size
-        if let Some(offsets) = &mut self.offsets {
-            if self.rsi_buffer.len() == self.block_size as usize {
-                // Calculate and store bit offset
-                let bit_offset = self.total_in * 8 - (self.avail_in * 8 + self.bitp);
-                offsets.push(bit_offset);
+    /// Replace the mapped prediction errors in `samples` with the samples themselves.
+    #[inline(always)]
+    fn undo(&mut self, samples: &mut [u32], has_reference: bool) {
+        let mut errors = &mut *samples;
+        if has_reference {
+            let Some((reference, rest)) = errors.split_first_mut() else {
+                return;
+            };
+            if self.signed {
+                // Sign extend
+                *reference = (*reference ^ self.sign_bit).wrapping_sub(self.sign_bit);
             }
+            self.previous = *reference;
+            errors = rest;
         }
 
-        // Check if we've reached the RSI size
-        if self.rsi_size == self.rsi_used_size() {
-            // Flush output and reset buffers
-            self.flush_kind();
-            self.flush_start = 0;
-            self.rsip = 0;
-
-            // Handle preprocessing flag
-            if self.pp {
-                self.reff = 1;
-                self.encoded_block_size = self.block_size - 1;
-            }
-
-            // Handle RSI padding
-            if self.flags.intersects(Flags::AEC_PAD_RSI) {
-                self.bitp -= self.bitp % 8;
+        let max = self.max;
+        let mut previous = self.previous;
+        // Small errors alternate between above and below the previous sample; once the
+        // nearer end of the range is passed they only go the other way.
+        if self.signed {
+            for value in errors {
+                let error = *value;
+                let magnitude = (error >> 1) + (error & 1);
+                let (room, far) = if (previous as i32) < 0 {
+                    (
+                        max.wrapping_add(previous).wrapping_add(1),
+                        error.wrapping_sub(max).wrapping_sub(1),
+                    )
+                } else {
+                    (max.wrapping_sub(previous), max.wrapping_sub(error))
+                };
+                previous = if magnitude <= room {
+                    previous.wrapping_add(unfold(error))
+                } else {
+                    far
+                };
+                *value = previous;
             }
         } else {
-            // Not at RSI boundary, prepare for next block
-            self.reff = 0;
-            self.encoded_block_size = self.block_size;
-        }
-
-        // Switch back to ID mode
-        self.run_id()
-    }
-}
-
-fn bytes_to_sample_values(bytes: &[u8], bytes_per_sample: usize) -> Vec<f64> {
-    if bytes_per_sample == 0 || bytes_per_sample > 4 {
-        return Vec::new();
-    }
-
-    match bytes_per_sample {
-        1 => bytes.iter().map(|&b| b as f64).collect(),
-        2 => bytes
-            .chunks_exact(2)
-            .map(|chunk| u16::from_ne_bytes(chunk.try_into().unwrap()) as f64)
-            .collect(),
-        3 => bytes
-            .chunks_exact(3)
-            .map(|chunk| {
-                // Pad the 3-byte chunk to 4 bytes for u32 conversion
-                let mut buf = [0u8; 4];
-                buf[..3].copy_from_slice(chunk);
-                u32::from_le_bytes(buf) as f64
-            })
-            .collect(),
-        4 => bytes
-            .chunks_exact(4)
-            .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()) as f64)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn create_se_table() -> [i32; 2 * (SE_TABLE_SIZE + 1)] {
-    let mut table = [0; 2 * (SE_TABLE_SIZE + 1)];
-    let mut k: i32 = 0;
-    for i in 0..13 {
-        let ms: i32 = k;
-        for _ in 0..=i {
-            let ksize = k as usize;
-            table[2 * ksize] = i;
-            table[2 * ksize + 1] = ms;
-            k += 1;
-        }
-    }
-    table
-}
-
-fn is_big_endian() -> bool {
-    cfg!(target_endian = "big")
-}
-
-fn modify_aec_flags(flags: Flags) -> Flags {
-    let mut new_flags = flags;
-    new_flags &= !Flags::AEC_DATA_3BYTE; // disable support for 3-bytes per value
-    if is_big_endian() {
-        new_flags |= Flags::AEC_DATA_MSB; // enable big-endian
-    } else {
-        new_flags &= !Flags::AEC_DATA_MSB; // enable little-endian
-    }
-    new_flags
-}
-
-pub fn extract_ccsds_data(
-    data: Vec<u8>,
-    block_len: u8,
-    compression_options_mask: u8,
-    avail_out: usize,
-    reference_sample_interval: u16,
-    bits_per_sample: usize,
-) -> Result<Vec<f64>, GribberishError> {
-    let encoded_bytes_per_sample: usize = bits_per_sample.div_ceil(8);
-
-    let flags = modify_aec_flags(Flags::from_bits_truncate(compression_options_mask));
-
-    // Prepare the input stream
-    let state_or_error = InternalState::new(
-        bits_per_sample,
-        block_len as u32,
-        reference_sample_interval as u32,
-        flags,
-        avail_out,
-        data,
-    );
-    if let Err(e) = state_or_error {
-        return Err(GribberishError::MessageError(e.to_string()));
-    }
-    let mut state = state_or_error.unwrap();
-    // The decoder may use wider storage than the encoded sample width.
-    let sample_count = avail_out / encoded_bytes_per_sample;
-    state.avail_out = sample_count * state.bytes_per_sample;
-
-    // Decode the data
-    let mut status: DecodeStatus;
-    let mut count = 0;
-    loop {
-        status = state.run();
-        count += 1;
-
-        match status {
-            DecodeStatus::Continue => continue,
-            DecodeStatus::Exit => break,
-            DecodeStatus::Error(msg) => {
-                return Err(GribberishError::MessageError(format!(
-                    "Error: {:?} at count: {:?}, still available: {:?}, processed: {:?}",
-                    msg,
-                    count,
-                    state.avail_out,
-                    state.next_out.len()
-                )))
+            let middle = max / 2 + 1;
+            for value in errors {
+                let error = *value;
+                let magnitude = (error >> 1) + (error & 1);
+                let mirror = if previous & middle == 0 { 0 } else { max };
+                previous = if magnitude <= mirror ^ previous {
+                    previous.wrapping_add(unfold(error))
+                } else {
+                    mirror ^ error
+                };
+                *value = previous;
             }
         }
+        self.previous = previous;
     }
+}
 
-    // Validate
-    if matches!(status, DecodeStatus::Exit)
-        && state.avail_out > 0
-        && state.avail_out < state.bytes_per_sample
-    {
-        return Err(GribberishError::MessageError("Memory error".to_string()));
-    }
-
-    // Flush remaining data
-    state.flush_kind();
-    Ok(bytes_to_sample_values(
-        state.next_out.as_slice(),
-        state.bytes_per_sample,
-    ))
+/// Map 0, 1, 2, 3, 4... to 0, -1, 1, -2, 2...
+#[inline(always)]
+fn unfold(error: u32) -> u32 {
+    (error >> 1) ^ (error & 1).wrapping_neg()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn uncompressed_block(samples: &[u32], bits_per_sample: usize) -> Vec<u8> {
-        let mut bits = vec![true; 5];
-        for sample in samples {
-            for shift in (0..bits_per_sample).rev() {
-                bits.push((sample & (1 << shift)) != 0);
+    struct BitWriter {
+        bytes: Vec<u8>,
+        used: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            BitWriter {
+                bytes: vec![],
+                used: 0,
             }
         }
 
-        bits.chunks(8)
-            .map(|chunk| {
-                chunk
-                    .iter()
-                    .enumerate()
-                    .fold(0, |byte, (index, bit)| byte | ((*bit as u8) << (7 - index)))
-            })
-            .collect()
+        fn put(&mut self, value: u32, width: usize) -> &mut Self {
+            for bit in (0..width).rev() {
+                if self.used.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                let last = self.bytes.last_mut().unwrap();
+                *last |= (((value >> bit) & 1) as u8) << (7 - self.used % 8);
+                self.used += 1;
+            }
+            self
+        }
+
+        fn zeros_then_one(&mut self, zeros: usize) -> &mut Self {
+            for _ in 0..zeros {
+                self.put(0, 1);
+            }
+            self.put(1, 1)
+        }
+    }
+
+    fn parameters(bits_per_sample: usize, rsi: usize, options: u8) -> Parameters {
+        Parameters {
+            bits_per_sample,
+            block_size: 8,
+            rsi,
+            options,
+        }
+    }
+
+    fn decode(data: &[u8], parameters: Parameters, count: usize) -> Vec<f64> {
+        extract_ccsds_data(data, parameters, count, 0, Scaling::new(0, 0, 0.0)).unwrap()
     }
 
     #[test]
-    fn extracts_24_bit_samples_from_four_byte_decoder_storage() {
+    fn extracts_24_bit_samples() {
         let samples = [
             0x000001, 0x000102, 0x010203, 0x102030, 0x234567, 0x789abc, 0xabcdef, 0xffffff,
         ];
-        let compressed = uncompressed_block(&samples, 24);
+        let mut stream = BitWriter::new();
+        stream.put(31, 5);
+        for sample in samples {
+            stream.put(sample, 24);
+        }
+        assert_eq!(
+            decode(&stream.bytes, parameters(24, 1, 0), 8),
+            samples.map(|sample| sample as f64)
+        );
+        // Only as many samples as asked for, or as there are blocks of
+        assert_eq!(decode(&stream.bytes, parameters(24, 1, 0), 3).len(), 3);
+        assert_eq!(decode(&stream.bytes, parameters(24, 1, 0), 100).len(), 8);
+    }
 
-        let decoded = extract_ccsds_data(compressed, 8, 0, samples.len() * 3, 1, 24).unwrap();
+    #[test]
+    fn splits_with_fundamental_sequences_longer_than_a_load() {
+        let highs = [0usize, 200, 1, 57, 63, 64, 2, 130];
+        let mut stream = BitWriter::new();
+        stream.put(3, 4); // k = 2
+        for high in highs {
+            stream.zeros_then_one(high);
+        }
+        for low in 0..8 {
+            stream.put(low % 4, 2);
+        }
+        let expected: Vec<f64> = highs
+            .iter()
+            .enumerate()
+            .map(|(i, high)| (high * 4 + i % 4) as f64)
+            .collect();
+        assert_eq!(decode(&stream.bytes, parameters(16, 1, 0), 8), expected);
+    }
 
-        assert_eq!(decoded, samples.map(|sample| sample as f64));
+    #[test]
+    fn restricted_options_shorten_the_block_id() {
+        let samples = [0u32, 3, 7, 1, 2, 6, 5, 4];
+        for (options, id_bits) in [(0, 3), (Flags::AEC_RESTRICTED.bits(), 2)] {
+            let mut stream = BitWriter::new();
+            stream.put(u32::MAX, id_bits);
+            for sample in samples {
+                stream.put(sample, 3);
+            }
+            assert_eq!(
+                decode(&stream.bytes, parameters(3, 1, options), 8),
+                samples.map(|sample| sample as f64)
+            );
+        }
+    }
+
+    #[test]
+    fn reference_samples_with_the_top_bit_set_do_not_panic() {
+        // One zero block, whose reference sample repeats
+        let mut stream = BitWriter::new();
+        stream.put(0, 6).put(0xffff_fffe, 32).zeros_then_one(0);
+        let preprocess = Flags::AEC_DATA_PREPROCESS.bits();
+        assert_eq!(
+            decode(&stream.bytes, parameters(32, 1, preprocess), 8),
+            vec![4294967294.0; 8]
+        );
+        let signed = preprocess | Flags::AEC_DATA_SIGNED.bits();
+        assert_eq!(
+            decode(&stream.bytes, parameters(32, 1, signed), 8),
+            vec![4294967294.0; 8]
+        );
+    }
+
+    #[test]
+    fn intervals_can_be_padded_to_whole_bytes() {
+        // Two intervals of one uncompressed block each: 3 bits of block id and 40 of
+        // samples, then 5 of padding.
+        let padding = 5;
+        for (options, padding) in [(0, 0), (Flags::AEC_PAD_RSI.bits(), padding)] {
+            let mut stream = BitWriter::new();
+            for start in [0, 16] {
+                stream.put(7, 3);
+                for sample in start..start + 8 {
+                    stream.put(sample, 5);
+                }
+                stream.put(0, padding);
+            }
+            let expected: Vec<f64> = (0..8).chain(16..24).map(|s| s as f64).collect();
+            assert_eq!(
+                decode(&stream.bytes, parameters(5, 1, options), 16),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_input_is_an_error() {
+        let scaling = Scaling::new(0, 0, 0.0);
+        let extract =
+            |data: &[u8], parameters| extract_ccsds_data(data, parameters, 64, 0, scaling);
+
+        for invalid in [
+            parameters(0, 1, 0),
+            parameters(33, 1, 0),
+            parameters(8, 0, 0),
+            parameters(8, 1, Flags::AEC_RESTRICTED.bits()),
+            Parameters {
+                block_size: 0,
+                ..parameters(8, 1, 0)
+            },
+            Parameters {
+                block_size: 9,
+                ..parameters(8, 1, 0)
+            },
+        ] {
+            assert!(extract(&[0; 64], invalid).is_err(), "{invalid:?}");
+        }
+
+        // More zero blocks than the interval holds
+        let mut stream = BitWriter::new();
+        stream.put(0, 5).zeros_then_one(3);
+        assert!(extract(&stream.bytes, parameters(16, 2, 0)).is_err());
+
+        // A second extension code outside the table
+        let mut stream = BitWriter::new();
+        stream.put(1, 5);
+        for _ in 0..8 {
+            stream.zeros_then_one(91);
+        }
+        assert!(extract(&stream.bytes, parameters(16, 2, 0)).is_err());
+
+        // Nothing but zeros never completes a code
+        assert!(extract(&[0; 64], parameters(16, 2, 0)).unwrap().is_empty());
+        assert!(extract(&[], parameters(16, 2, 0)).unwrap().is_empty());
     }
 }

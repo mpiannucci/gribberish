@@ -89,8 +89,25 @@ impl GribberishCodec {
         }
     }
 
-    /// Decode the message in `bytes` to `f64` values in grid order.
-    fn decode_values(&self, bytes: &[u8]) -> Result<Vec<f64>, CodecError> {
+    /// Decode the message in `bytes` to `f64` values in grid order, checking that they
+    /// fill a chunk of `shape` before doing any work in proportion to their number.
+    fn decode_chunk_values(
+        &self,
+        bytes: &[u8],
+        shape: &[NonZeroU64],
+    ) -> Result<Vec<f64>, CodecError> {
+        let check_count = |count: usize| {
+            let num_elements = shape
+                .iter()
+                .try_fold(1u64, |product, d| product.checked_mul(d.get()));
+            if num_elements == Some(count as u64) {
+                return Ok(());
+            }
+            Err(CodecError::Other(format!(
+                "GRIB message decodes to {count} values, which does not fill the chunk shape {shape:?}"
+            )))
+        };
+
         let message = Message::from_data(bytes, 0)
             .ok_or_else(|| CodecError::Other("Failed to read GRIB message".to_string()))?;
         let GribberishCodecConfiguration {
@@ -107,7 +124,14 @@ impl GribberishCodec {
 
         match self.variable {
             GribVariable::Latitude | GribVariable::Longitude => {
-                let (lat, lng) = projector()?.lat_lng_adjusted(adjust_longitude_range, north_up);
+                let projector = projector()?;
+                let (lat_count, lng_count) = projector.lat_lng_lengths();
+                check_count(if self.variable == GribVariable::Latitude {
+                    lat_count
+                } else {
+                    lng_count
+                })?;
+                let (lat, lng) = projector.lat_lng_adjusted(adjust_longitude_range, north_up);
                 Ok(if self.variable == GribVariable::Latitude {
                     lat
                 } else {
@@ -115,6 +139,10 @@ impl GribberishCodec {
                 })
             }
             GribVariable::Data => {
+                let count = message
+                    .grid_point_count()
+                    .map_err(|e| CodecError::Other(format!("Failed to size GRIB data: {e}")))?;
+                check_count(count)?;
                 let values = message
                     .data()
                     .map_err(|e| CodecError::Other(format!("Failed to decode GRIB data: {e}")))?;
@@ -127,25 +155,6 @@ impl GribberishCodec {
                 }
             }
         }
-    }
-
-    /// Decode the message in `bytes` and check it fills a chunk of `shape`.
-    fn decode_chunk_values(
-        &self,
-        bytes: &[u8],
-        shape: &[NonZeroU64],
-    ) -> Result<Vec<f64>, CodecError> {
-        let values = self.decode_values(bytes)?;
-
-        let num_elements: u64 = shape.iter().map(|d| d.get()).product();
-        if values.len() as u64 != num_elements {
-            return Err(CodecError::Other(format!(
-                "GRIB message decoded to {} values, but the chunk shape {:?} holds {num_elements}",
-                values.len(),
-                shape
-            )));
-        }
-        Ok(values)
     }
 }
 

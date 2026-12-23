@@ -33,6 +33,17 @@ impl Mercator {
             e,
         }
     }
+
+    /// Longitude in degrees, which depends on the easting alone.
+    pub fn inverse_longitude(&self, x: f64) -> f64 {
+        let lon = self.lon_origin + x / self.a_k0;
+        super::wrap_longitude_degrees(lon.to_degrees())
+    }
+
+    /// Latitude in degrees, which depends on the northing alone.
+    pub fn inverse_latitude(&self, y: f64) -> f64 {
+        inverse_conformal_t((-y / self.a_k0).exp(), self.e).to_degrees()
+    }
 }
 
 impl Projection for Mercator {
@@ -45,12 +56,7 @@ impl Projection for Mercator {
     }
 
     fn inverse_project_unchecked(&self, x: f64, y: f64) -> (f64, f64) {
-        let lon = self.lon_origin + x / self.a_k0;
-        let lat = inverse_conformal_t((-y / self.a_k0).exp(), self.e);
-        (
-            super::wrap_longitude_degrees(lon.to_degrees()),
-            lat.to_degrees(),
-        )
+        (self.inverse_longitude(x), self.inverse_latitude(y))
     }
 }
 

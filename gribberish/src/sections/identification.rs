@@ -1,5 +1,7 @@
 use super::grib_section::GribSection;
-use crate::utils::{read_u16_from_bytes, read_u32_from_bytes};
+use crate::utils::{
+    read_datetime_from_bytes, read_u16_from_bytes, read_u32_from_bytes, read_u8_from_bytes,
+};
 use chrono::prelude::*;
 use gribberish_macros::{DisplayDescription, FromValue};
 
@@ -81,44 +83,46 @@ impl<'a> IdentificationSection<'a> {
     }
 
     pub fn master_tables_version(&self) -> u8 {
-        self.data[9]
+        read_u8_from_bytes(self.data, 9).unwrap_or(u8::MAX)
     }
 
     pub fn local_tables_version(&self) -> u8 {
-        self.data[10]
+        read_u8_from_bytes(self.data, 10).unwrap_or(u8::MAX)
     }
 
     pub fn reference_date_significance(&self) -> ReferenceDataSignificance {
-        self.data[11].into()
+        read_u8_from_bytes(self.data, 11).unwrap_or(u8::MAX).into()
     }
 
+    /// # Panics
+    ///
+    /// If the file holds a date that does not exist. Use
+    /// [`try_reference_date`](Self::try_reference_date) for untrusted files.
     pub fn reference_date(&self) -> DateTime<Utc> {
-        let year = read_u16_from_bytes(self.data, 12).unwrap_or(0) as i32;
-        let month = self.data[14] as u32;
-        let day = self.data[15] as u32;
-        let hour = self.data[16] as u32;
-        let minute = self.data[17] as u32;
-        let second = self.data[18] as u32;
+        self.try_reference_date()
+            .expect("reference date does not exist")
+    }
 
-        Utc.with_ymd_and_hms(year, month, day, hour, minute, second)
-            .unwrap()
+    /// The reference date, or `None` if the file holds a date that does not exist.
+    pub fn try_reference_date(&self) -> Option<DateTime<Utc>> {
+        read_datetime_from_bytes(self.data, 12)
     }
 
     pub fn production_status(&self) -> ProductionStatus {
-        self.data[19].into()
+        read_u8_from_bytes(self.data, 19).unwrap_or(u8::MAX).into()
     }
 
     pub fn data_type(&self) -> GribDataType {
-        self.data[20].into()
+        read_u8_from_bytes(self.data, 20).unwrap_or(u8::MAX).into()
     }
 }
 
 impl<'a> GribSection for IdentificationSection<'a> {
     fn len(&self) -> usize {
-        read_u32_from_bytes(&self.data[0..4], 0).unwrap_or(0) as usize
+        read_u32_from_bytes(self.data, 0).unwrap_or(0) as usize
     }
 
     fn number(&self) -> u8 {
-        self.data[4]
+        read_u8_from_bytes(self.data, 4).unwrap_or(0)
     }
 }

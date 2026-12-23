@@ -11,7 +11,7 @@ use crate::{
         ProbabilityHorizontalForecastTemplate, ProbabilityHorizontalTimeIntervalTemplate,
         WavePeriodRangeEnsembleForecastTemplate, WavePeriodRangeHorizontalForecastTemplate,
     },
-    utils::{read_u16_from_bytes, read_u32_from_bytes},
+    utils::{read_u16_from_bytes, read_u32_from_bytes, read_u8_from_bytes},
 };
 
 pub struct ProductDefinitionSection<'a> {
@@ -32,7 +32,30 @@ impl<'a> ProductDefinitionSection<'a> {
     }
 
     pub fn product_definition_template(&self, discipline: u8) -> Option<Box<dyn ProductTemplate>> {
-        match self.product_definition_template_number() {
+        let template_number = self.product_definition_template_number();
+        // The templates read their fields at fixed offsets. For those covering a time
+        // interval this is the part before the list of time ranges, which may be empty.
+        let minimum_length = match template_number {
+            0 => 34,
+            1 => 37,
+            2 => 36,
+            5 => 47,
+            6 => 35,
+            8 => 46,
+            9 => 59,
+            10 => 47,
+            11 => 49,
+            12 => 48,
+            103 => 45,
+            104 => 48,
+            107 => 60,
+            _ => return None,
+        };
+        if self.data.len() < minimum_length {
+            return None;
+        }
+
+        match template_number {
             0 => Some(Box::new(HorizontalAnalysisForecastTemplate::new(
                 self.data.to_vec(),
                 discipline,
@@ -100,10 +123,10 @@ impl<'a> ProductDefinitionSection<'a> {
 
 impl<'a> GribSection for ProductDefinitionSection<'a> {
     fn len(&self) -> usize {
-        read_u32_from_bytes(&self.data[0..4], 0).unwrap_or(0) as usize
+        read_u32_from_bytes(self.data, 0).unwrap_or(0) as usize
     }
 
     fn number(&self) -> u8 {
-        self.data[4]
+        read_u8_from_bytes(self.data, 4).unwrap_or(0)
     }
 }

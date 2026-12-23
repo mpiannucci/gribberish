@@ -1,11 +1,7 @@
 use super::grib_section::GribSection;
-use std::str;
 
 fn validate_end_section(data: &[u8]) -> bool {
-    match str::from_utf8(&data[0..4]) {
-        Ok(s) => s == "7777",
-        _ => false,
-    }
+    data.starts_with(b"7777")
 }
 
 pub struct EndSection<'a> {
@@ -18,11 +14,11 @@ impl<'a> EndSection<'a> {
     }
 
     pub fn is_end_section(data: &[u8], offset: usize) -> bool {
-        validate_end_section(&data[offset..offset + 4])
+        data.get(offset..).is_some_and(validate_end_section)
     }
 
     pub fn valid(&self) -> bool {
-        validate_end_section(&self.data[0..4])
+        validate_end_section(self.data)
     }
 }
 

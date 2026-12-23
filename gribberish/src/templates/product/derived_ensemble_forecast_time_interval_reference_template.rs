@@ -1,5 +1,7 @@
 use crate::templates::template::{Template, TemplateType};
-use crate::utils::{read_i32_from_bytes, read_u16_from_bytes, read_u32_from_bytes};
+use crate::utils::{
+    read_datetime_from_bytes, read_i32_from_bytes, read_u32_from_bytes, read_u8_from_bytes,
+};
 use chrono::prelude::*;
 
 use super::product_template::ProductTemplate;
@@ -55,21 +57,23 @@ impl DerivedEnsembleForecastTimeIntervalReferenceTemplate {
         as_signed!(read_u32_from_bytes(&self.data, 30).unwrap_or(0), 32, i32)
     }
 
+    /// # Panics
+    ///
+    /// If the file holds a date that does not exist. Use
+    /// [`try_valid_end_date`](Self::try_valid_end_date) for untrusted files.
     pub fn valid_end_date(&self) -> DateTime<Utc> {
-        let data = self.data();
-        let year = read_u16_from_bytes(data, 34).unwrap_or(0) as i32;
-        let month = data[36] as u32;
-        let day = data[37] as u32;
-        let hour = data[38] as u32;
-        let minute = data[39] as u32;
-        let second = data[40] as u32;
+        self.try_valid_end_date()
+            .expect("end of time interval does not exist")
+    }
 
-        Utc.with_ymd_and_hms(year as i32, month, day, hour, minute, second)
-            .unwrap()
+    /// The end of the time interval, or `None` if the file holds a date that does not
+    /// exist.
+    pub fn try_valid_end_date(&self) -> Option<DateTime<Utc>> {
+        read_datetime_from_bytes(self.data(), 34)
     }
 
     pub fn number_of_time_ranges(&self) -> u8 {
-        self.data()[41]
+        read_u8_from_bytes(self.data(), 41).unwrap_or(u8::MAX)
     }
 
     pub fn number_of_values_missing_from_stats(&self) -> u32 {
@@ -77,11 +81,15 @@ impl DerivedEnsembleForecastTimeIntervalReferenceTemplate {
     }
 
     pub fn type_of_time_interval(&self) -> TypeOfTimeInterval {
-        self.data()[47].into()
+        read_u8_from_bytes(self.data(), 47)
+            .unwrap_or(u8::MAX)
+            .into()
     }
 
     pub fn statistical_process_time_unit(&self) -> TimeUnit {
-        self.data()[48].into()
+        read_u8_from_bytes(self.data(), 48)
+            .unwrap_or(u8::MAX)
+            .into()
     }
 
     pub fn statistical_process_time_interval(&self) -> u32 {
@@ -115,7 +123,11 @@ impl ProductTemplate for DerivedEnsembleForecastTimeIntervalReferenceTemplate {
     }
 
     fn time_increment_unit(&self) -> Option<TimeUnit> {
-        Some(self.data()[53].into())
+        Some(
+            read_u8_from_bytes(self.data(), 53)
+                .unwrap_or(u8::MAX)
+                .into(),
+        )
     }
 
     fn time_interval(&self) -> i32 {
@@ -127,7 +139,7 @@ impl ProductTemplate for DerivedEnsembleForecastTimeIntervalReferenceTemplate {
     }
 
     fn forecast_end_datetime(&self, _reference_date: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        Some(self.valid_end_date())
+        self.try_valid_end_date()
     }
 
     fn first_fixed_surface_type(&self) -> FixedSurfaceType {
@@ -157,7 +169,11 @@ impl ProductTemplate for DerivedEnsembleForecastTimeIntervalReferenceTemplate {
     }
 
     fn statistical_process_type(&self) -> Option<TypeOfStatisticalProcessing> {
-        Some(self.data()[46].into())
+        Some(
+            read_u8_from_bytes(self.data(), 46)
+                .unwrap_or(u8::MAX)
+                .into(),
+        )
     }
 
     fn is_anomaly(&self) -> bool {

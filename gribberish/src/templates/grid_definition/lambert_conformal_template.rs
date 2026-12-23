@@ -1,6 +1,6 @@
 use bitvec::prelude::*;
 
-use mappers::{projections::LambertConformalConic, Ellipsoid, Projection};
+use mappers::{projections::LambertConformalConic, Ellipsoid, Projection, ProjectionError};
 
 use crate::{
     error::GribberishError,
@@ -9,12 +9,14 @@ use crate::{
         iter::projection::{
             GridProjection, LatLngProjection, ProjectedGrid, RegularCoordinateIterator,
         },
+        projections::lambert_conformal::LambertConformal,
         read_u32_from_bytes,
     },
 };
 
 use super::{
     earth_shape::EarthShapeDefinition,
+    grid_definition_template::check_grid_size,
     tables::{
         EarthShape, ProjectionCenter, ProjectionCenterFlags, ScanningMode, ScanningModeFlags,
     },
@@ -201,23 +203,23 @@ impl LambertConformalTemplate {
     }
 
     pub fn projection(&self) -> Result<LambertConformalConic, GribberishError> {
-        let mut lng = self.longitude_of_paralell_meridian_to_latitude_increase();
-        lng = if lng > 180.0 { lng - 360.0 } else { lng };
-
-        let earth_shape = self.earth_ellipsoid()?;
-
         LambertConformalConic::new(
-            lng,
+            self.reference_longitude(),
             self.latitude_of_dx_dy(),
             self.latin_1(),
             self.latin_2(),
-            earth_shape,
+            self.earth_ellipsoid()?,
         )
-        .map_err(|e| {
-            GribberishError::GridTemplateError(format!(
-                "Failed to create lambert conformal conic projection: {e}"
-            ))
-        })
+        .map_err(projection_error)
+    }
+
+    fn reference_longitude(&self) -> f64 {
+        let lng = self.longitude_of_paralell_meridian_to_latitude_increase();
+        if lng > 180.0 {
+            lng - 360.0
+        } else {
+            lng
+        }
     }
 
     pub fn project_axes(
@@ -262,6 +264,12 @@ impl LambertConformalTemplate {
     }
 }
 
+fn projection_error(e: ProjectionError) -> GribberishError {
+    GribberishError::GridTemplateError(format!(
+        "Failed to create lambert conformal conic projection: {e}"
+    ))
+}
+
 impl GridDefinitionTemplate for LambertConformalTemplate {
     fn proj_name(&self) -> String {
         "lcc".to_string()
@@ -301,7 +309,7 @@ impl GridDefinitionTemplate for LambertConformalTemplate {
     }
 
     fn grid_point_count(&self) -> usize {
-        (self.number_of_points_on_x_axis() * self.number_of_points_on_y_axis()) as usize
+        self.x_count().saturating_mul(self.y_count())
     }
 
     fn is_regular_grid(&self) -> bool {
@@ -317,6 +325,7 @@ impl GridDefinitionTemplate for LambertConformalTemplate {
     }
 
     fn projector(&self) -> Result<LatLngProjection, GribberishError> {
+        check_grid_size(self.x_count(), self.y_count())?;
         let mut start_lng = self.longitude_of_first_grid_point();
         start_lng = if start_lng > 180.0 {
             start_lng - 360.0
@@ -324,7 +333,14 @@ impl GridDefinitionTemplate for LambertConformalTemplate {
             start_lng
         };
 
-        let projection = self.projection()?;
+        let projection = LambertConformal::new(
+            self.reference_longitude(),
+            self.latitude_of_dx_dy(),
+            self.latin_1(),
+            self.latin_2(),
+            self.earth_ellipsoid()?,
+        )
+        .map_err(projection_error)?;
 
         let (start_x, start_y) = projection
             .project(start_lng, self.latitude_of_first_grid_point())

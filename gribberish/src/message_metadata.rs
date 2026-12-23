@@ -62,7 +62,7 @@ pub struct MessageMetadata {
 
 impl MessageMetadata {
     pub fn data_point_count(&self) -> usize {
-        self.grid_shape.0 * self.grid_shape.1
+        self.grid_shape.0.saturating_mul(self.grid_shape.1)
     }
 
     pub fn latlng(&self) -> (Vec<f64>, Vec<f64>) {
@@ -142,33 +142,35 @@ impl<'a> TryFrom<&Message<'a>> for MessageMetadata {
     type Error = GribberishError;
 
     fn try_from(message: &Message<'a>) -> Result<Self, Self::Error> {
-        let (first_fixed_surface_type, first_fixed_surface_value) =
-            message.first_fixed_surface()?;
+        let description = message.describe()?;
+        let key = description.key();
+        let grid = message.grid_template()?;
+        let (first_fixed_surface_type, first_fixed_surface_value) = description.first_fixed_surface;
         let (second_fixed_surface_type, second_fixed_surface_value) =
-            message.second_fixed_surface()?;
+            description.second_fixed_surface;
 
         Ok(MessageMetadata {
-            key: message.key()?,
+            key,
             byte_offset: message.byte_offset(),
             message_size: message.len(),
-            var: message.variable_abbrev()?,
-            name: message.variable_name()?,
-            units: message.unit()?,
-            generating_process: message.generating_process()?,
-            statistical_process: message.statistical_process_type()?,
-            time_unit: message.time_unit()?,
-            time_increment_unit: message.time_increment_unit()?,
-            time_interval: message.time_interval()?,
-            time_increment_interval: message.time_increment_interval()?,
+            var: description.parameter.abbrev,
+            name: description.parameter.name,
+            units: description.parameter.unit,
+            generating_process: description.generating_process,
+            statistical_process: description.statistical_process,
+            time_unit: description.time_unit,
+            time_increment_unit: description.time_increment_unit,
+            time_interval: description.time_interval,
+            time_increment_interval: description.time_increment_interval,
             first_fixed_surface_type,
             first_fixed_surface_value,
             second_fixed_surface_type,
             second_fixed_surface_value,
-            discipline: message.discipline()?.to_string(),
-            category: message.category()?,
-            discipline_value: message.discipline_value()?,
-            category_value: message.category_value()?,
-            parameter_value: message.parameter_value()?,
+            category: description.category,
+            discipline_value: description.discipline.clone() as u8,
+            discipline: description.discipline.to_string(),
+            category_value: description.category_value,
+            parameter_value: description.parameter_value,
             data_compression: format!(
                 "{}: {}",
                 message.data_template_number().unwrap_or(99),
@@ -177,24 +179,24 @@ impl<'a> TryFrom<&Message<'a>> for MessageMetadata {
                     .unwrap_or("Unknown".to_string())
             ),
             has_bitmap: message.has_bitmap(),
-            reference_date: message.reference_date()?,
-            forecast_date: message.forecast_date()?,
-            forecast_end_date: message.forecast_end_date()?,
-            proj: message.proj_string()?,
-            crs: message.crs()?,
-            is_regular_grid: message.is_regular_grid()?,
-            grid_shape: message.grid_dimensions()?,
-            projector: message.latlng_projector()?,
-            perturbation_number: message.perturbation_number()?,
-            number_of_ensemble_members: message.number_of_ensemble_members()?,
-            derived_forecast_type: message.derived_forecast_type()?,
-            percentile_value: message.percentile_value()?,
-            probability_type: message.probability_type()?,
-            forecast_probability_number: message.forecast_probability_number()?,
-            probability_lower_limit: message.probability_lower_limit()?,
-            probability_upper_limit: message.probability_upper_limit()?,
-            is_anomaly: message.is_anomaly()?,
-            wave_period_range: message.wave_period_range()?,
+            reference_date: description.reference_date?,
+            forecast_date: description.forecast_date?,
+            forecast_end_date: description.forecast_end_date,
+            proj: grid.proj_string(),
+            crs: grid.crs(),
+            is_regular_grid: grid.is_regular_grid(),
+            grid_shape: (grid.y_count(), grid.x_count()),
+            projector: grid.projector()?,
+            perturbation_number: description.perturbation_number,
+            number_of_ensemble_members: description.number_of_ensemble_members,
+            derived_forecast_type: description.derived_forecast_type,
+            percentile_value: description.percentile_value,
+            probability_type: description.probability_type,
+            forecast_probability_number: description.forecast_probability_number,
+            probability_lower_limit: description.probability_lower_limit,
+            probability_upper_limit: description.probability_upper_limit,
+            is_anomaly: description.is_anomaly,
+            wave_period_range: description.wave_period_range,
         })
     }
 }

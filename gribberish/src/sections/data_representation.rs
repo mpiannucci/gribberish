@@ -3,7 +3,7 @@ use crate::templates::data_representation::{
     ComplexSpatialPackingDataRepresentationTemplate, DataRepresentationTemplate,
     SimplePackingDataRepresentationTemplate,
 };
-use crate::utils::{read_u16_from_bytes, read_u32_from_bytes};
+use crate::utils::{read_u16_from_bytes, read_u32_from_bytes, read_u8_from_bytes};
 
 #[cfg(feature = "jpeg")]
 use crate::templates::data_representation::JPEGDataRepresentationTemplate;
@@ -31,6 +31,18 @@ impl<'a> DataRepresentationSection<'a> {
 
     pub fn data_representation_template(&self) -> Option<Box<dyn DataRepresentationTemplate<f64>>> {
         let template_number = self.data_representation_template_number();
+        // The templates read their fields at fixed offsets.
+        let minimum_length = match template_number {
+            0 | 41 => 21,
+            2 => 47,
+            3 => 49,
+            40 => 23,
+            42 => 25,
+            _ => return None,
+        };
+        if self.data.len() < minimum_length {
+            return None;
+        }
         match template_number {
             0 => Some(Box::new(SimplePackingDataRepresentationTemplate::new(
                 self.data.to_vec(),
@@ -59,10 +71,10 @@ impl<'a> DataRepresentationSection<'a> {
 
 impl<'a> GribSection for DataRepresentationSection<'a> {
     fn len(&self) -> usize {
-        read_u32_from_bytes(&self.data[0..4], 0).unwrap_or(0) as usize
+        read_u32_from_bytes(self.data, 0).unwrap_or(0) as usize
     }
 
     fn number(&self) -> u8 {
-        self.data[4]
+        read_u8_from_bytes(self.data, 4).unwrap_or(0)
     }
 }

@@ -1,7 +1,7 @@
 use bitvec::prelude::*;
 
 use super::earth_shape::EarthShapeDefinition;
-use super::grid_definition_template::GridDefinitionTemplate;
+use super::grid_definition_template::{check_grid_size, GridDefinitionTemplate};
 use super::tables::{EarthShape, ScanningMode, ScanningModeFlags};
 use crate::error::GribberishError;
 use crate::templates::template::{Template, TemplateType};
@@ -195,7 +195,7 @@ impl GridDefinitionTemplate for LatLngTemplate {
     }
 
     fn grid_point_count(&self) -> usize {
-        (self.parallel_point_count() * self.meridian_point_count()) as usize
+        self.x_count().saturating_mul(self.y_count())
     }
 
     fn is_regular_grid(&self) -> bool {
@@ -211,16 +211,22 @@ impl GridDefinitionTemplate for LatLngTemplate {
     }
 
     fn projector(&self) -> Result<LatLngProjection, GribberishError> {
+        // A reduced grid marks the number of points along a parallel as missing. It has
+        // no longitude axis, but the rest of its metadata is still good.
+        let [x_count, y_count] =
+            [self.x_count(), self.y_count()].map(|n| if n == u32::MAX as usize { 0 } else { n });
+        check_grid_size(x_count, y_count)?;
+
         let lat_iter = RegularCoordinateIterator::new(
             self.start_latitude(),
             self.j_direction_increment(),
-            self.y_count(),
+            y_count,
         );
 
         let lon_iter = RegularCoordinateIterator::new(
             self.start_longitude(),
             self.i_direction_increment(),
-            self.x_count(),
+            x_count,
         );
 
         Ok(LatLngProjection::PlateCaree(PlateCareeProjection {

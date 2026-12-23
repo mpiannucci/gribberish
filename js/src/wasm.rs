@@ -326,12 +326,14 @@ pub fn decode_zarr_chunk(
   variable: Option<String>,
   adjust_longitude_range: Option<bool>,
   north_up: Option<bool>,
+  chunk_shape: Option<Vec<u32>>,
 ) -> Result<Vec<f64>, JsError> {
   crate::common::decode_zarr_chunk(
     buffer,
     variable.as_deref(),
     adjust_longitude_range.unwrap_or(false),
     north_up.unwrap_or(false),
+    chunk_shape.as_deref(),
   )
   .map_err(|e| JsError::new(&e))
 }

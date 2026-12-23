@@ -72,7 +72,9 @@ export function createGribberishCodec({ decode, load }) {
         )
       }
       const { var: variable, adjust_longitude_range, north_up } = this.configuration
-      const values = decodeZarrChunk(bytes, variable, adjust_longitude_range, north_up)
+      // The shape is checked before the message is decoded, so that a small message
+      // claiming a huge grid cannot exhaust memory.
+      const values = decodeZarrChunk(bytes, variable, adjust_longitude_range, north_up, this.shape)
       const expected = this.shape.reduce((a, b) => a * b, 1)
       if (values.length !== expected) {
         throw new Error(

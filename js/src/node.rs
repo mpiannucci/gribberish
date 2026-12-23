@@ -32,8 +32,7 @@ pub struct GribMessage {
 impl GribMessage {
   #[napi(factory)]
   pub fn parse_from_buffer(buffer: Uint8Array, offset: u32) -> napi::Result<Self> {
-    let buf = buffer.to_vec();
-    let message = read_message(&buf, offset as usize)
+    let message = read_message(&buffer, offset as usize)
       .ok_or_else(|| napi::Error::from_reason("Failed to read GRIB message at offset"))?;
     let message =
       DataMessage::try_from(&message).map_err(|e| napi::Error::from_reason(e.to_string()))?;
@@ -240,8 +239,7 @@ pub fn adjust_latitude_values(latitudes: Vec<f64>) -> Vec<f64> {
 
 #[napi]
 pub fn parse_messages_from_buffer(buffer: Uint8Array) -> Vec<GribMessage> {
-  let buf = buffer.to_vec();
-  read_messages(&buf)
+  read_messages(&buffer)
     .filter_map(|gm| {
       DataMessage::try_from(&gm)
         .ok()
@@ -326,19 +324,22 @@ impl GribMessageMetadataFactory {
 /// `variable` of `"latitude"` or `"longitude"` decodes that coordinate from the
 /// message's grid (without decoding the data section); anything else decodes
 /// the data values. `adjustLongitudeRange` and `northUp` behave as in
-/// `dataAdjusted` / `latlngAdjusted`.
+/// `dataAdjusted` / `latlngAdjusted`. When `chunkShape` is given, a message
+/// that does not fill it throws before it is decoded.
 #[napi]
 pub fn decode_zarr_chunk(
   buffer: Uint8Array,
   variable: Option<String>,
   adjust_longitude_range: Option<bool>,
   north_up: Option<bool>,
+  chunk_shape: Option<Vec<u32>>,
 ) -> napi::Result<Float64Array> {
   crate::common::decode_zarr_chunk(
     &buffer,
     variable.as_deref(),
     adjust_longitude_range.unwrap_or(false),
     north_up.unwrap_or(false),
+    chunk_shape.as_deref(),
   )
   .map(Float64Array::new)
   .map_err(napi::Error::from_reason)

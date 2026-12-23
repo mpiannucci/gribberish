@@ -15,3 +15,11 @@ Scans a grib2 file and writes each message to a separate grib2 file. optionally 
 ```bash
 cargo run --release --example split_messages -- -o /path/to/dest /path/to/grib.grib2
 ```
+
+## Benchmark
+
+Times scanning, decoding and coordinate generation for each file
+
+```bash
+cargo run --release --example benchmark -- ../test-data/*.grib2
+```
