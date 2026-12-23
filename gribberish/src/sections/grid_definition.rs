@@ -57,6 +57,28 @@ impl<'a> GridDefinitionSection<'a> {
         self.data[11].into()
     }
 
+    /// Number of points in a row if the values are stored row by row and every second row runs in
+    /// the opposite direction to the first (bit 4 of the scanning mode), as in NOAA's NDFD and
+    /// National Blend of Models files. `None` for all other grids, also for those with shifted
+    /// rows or with rows of different lengths.
+    pub fn alternating_row_length(&self) -> Option<usize> {
+        let scanning_mode = match self.data.get(12..14)? {
+            [0, 0] => self.data.get(71)?,
+            [0, 10] => self.data.get(59)?,
+            [0, 20] | [0, 30] => self.data.get(64)?,
+            _ => return None,
+        };
+        // The first two bits are the direction of the first row and of the columns
+        if scanning_mode & 0b0011_1111 != 0b0001_0000 || self.optional_defining_number() != 0 {
+            return None;
+        }
+
+        let row_length = read_u32_from_bytes(self.data, 30)? as usize;
+        let row_count = read_u32_from_bytes(self.data, 34)? as usize;
+        let fills_grid = row_length.checked_mul(row_count) == Some(self.data_point_count());
+        (row_length > 0 && fills_grid).then_some(row_length)
+    }
+
     pub fn grid_definition_template_number(&self) -> u16 {
         read_u16_from_bytes(self.data, 12).unwrap_or(0)
     }

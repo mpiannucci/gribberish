@@ -964,18 +964,25 @@ impl<'a> Message<'a> {
                     scaled_unpacked_data
                 };
 
-                let count = unwrap_or_return!(
+                let grid_definition = unwrap_or_return!(
                     self.sections().find_map(|s| match s {
-                        Section::GridDefinition(grid_definition) => {
-                            Some(grid_definition.data_point_count())
-                        }
+                        Section::GridDefinition(grid_definition) => Some(grid_definition),
                         _ => None,
                     }),
                     GribberishError::MessageError(
                         "Grid definition section not found when reading message data".into()
                     )
                 );
-                data.resize(count, 0.0);
+                data.resize(grid_definition.data_point_count(), 0.0);
+
+                // The coordinates go the same way in every row, so turn round the rows that
+                // are stored in the opposite direction.
+                if let Some(row_length) = grid_definition.alternating_row_length() {
+                    for row in data.chunks_exact_mut(row_length).skip(1).step_by(2) {
+                        row.reverse();
+                    }
+                }
+
                 Ok(data)
             }
         }
