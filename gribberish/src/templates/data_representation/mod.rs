@@ -1,4 +1,5 @@
 pub mod ccsds_template;
+mod complex_groups;
 pub mod complex_packing_template;
 pub mod complex_spatial_packing_template;
 pub mod data_representation_template;

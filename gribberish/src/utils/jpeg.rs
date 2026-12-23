@@ -1,112 +1,75 @@
-use std::convert::TryInto;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::slice;
 
+use super::alloc::try_zeroed;
+use super::scaling::Scaling;
 use crate::error::GribberishError;
 
 // https://github.com/ecmwf/eccodes/blob/develop/src/grib_openjpeg_encoding.c
 // https://github.com/leoschwarz/jpeg2000-rust/blob/master/src/decode/mod.rs
 
-pub struct JpegUserData<'a> {
-    input_stream: bool,
-    offset: usize,
-    output: Vec<u8>,
+/// The code stream being decoded, and how much of it OpenJPEG has consumed.
+/// `offset` never exceeds the length of `input`.
+struct Input<'a> {
     input: &'a [u8],
+    offset: usize,
 }
 
-impl<'a> JpegUserData<'a> {
-    pub fn new_input(data: &'a [u8]) -> Self {
-        JpegUserData {
-            input_stream: true,
-            offset: 0,
-            output: Vec::new(),
-            input: data,
-        }
+impl Input<'_> {
+    fn remaining(&self) -> &[u8] {
+        self.input.get(self.offset..).unwrap_or_default()
     }
 }
 
-pub unsafe extern "C" fn jpeg_opj_stream_read_fn(
-    p_buffer: *mut c_void,
-    p_nb_bytes: usize,
-    p_user_data: *mut c_void,
-) -> usize {
-    let userdata = &mut *(p_user_data as *mut JpegUserData);
-    assert!(userdata.input_stream);
+// OpenJPEG calls these from C, where a Rust panic would abort the process, so they must
+// not be able to panic. `user_data` is the `Input` registered in `extract_jpeg_data`.
 
-    let n_imgsize = userdata.input.len();
-    let n_byteleft = n_imgsize - userdata.offset;
-
-    let mut n_read = p_nb_bytes;
-
-    if n_read > n_byteleft {
-        n_read = n_byteleft;
+/// Copy up to `len` bytes into `buffer`, returning how many, or -1 at the end.
+unsafe extern "C" fn read(buffer: *mut c_void, len: usize, user_data: *mut c_void) -> usize {
+    const END_OF_STREAM: usize = usize::MAX;
+    if buffer.is_null() || user_data.is_null() {
+        return END_OF_STREAM;
     }
+    let input = &mut *(user_data as *mut Input);
+    let remaining = input.remaining();
+    let count = remaining.len().min(len);
+    if count == 0 {
+        return END_OF_STREAM;
+    }
+    std::ptr::copy_nonoverlapping(remaining.as_ptr(), buffer as *mut u8, count);
+    input.offset += count;
+    count
+}
 
-    if userdata.input.is_empty() || p_buffer.is_null() || n_read == 0 || n_byteleft == 0 {
-        // TODO: The original returned -1 here,
-        // but for some reason our signature is usize...
+/// Skip up to `len` bytes, returning how many, or -1 at the end.
+unsafe extern "C" fn skip(len: i64, user_data: *mut c_void) -> i64 {
+    if user_data.is_null() {
+        return -1;
+    }
+    let input = &mut *(user_data as *mut Input);
+    let Ok(len) = usize::try_from(len) else {
+        return -1;
+    };
+    let count = input.remaining().len().min(len);
+    if count == 0 && len != 0 {
+        return -1;
+    }
+    input.offset += count;
+    count as i64
+}
+
+/// Move to an absolute position, returning whether it exists.
+unsafe extern "C" fn seek(position: i64, user_data: *mut c_void) -> i32 {
+    if user_data.is_null() {
         return 0;
     }
-
-    let target = slice::from_raw_parts_mut(p_buffer as *mut u8, n_read);
-    let offset = userdata.offset;
-    target.copy_from_slice(&userdata.input[offset..offset + n_read]);
-
-    userdata.offset += n_read;
-
-    n_read
-}
-
-pub unsafe extern "C" fn jpeg_opj_stream_write_fn(
-    p_buffer: *mut c_void,
-    p_nb_bytes: usize,
-    p_user_data: *mut c_void,
-) -> usize {
-    let userdata = p_user_data as *mut JpegUserData;
-    assert!(!(*userdata).input_stream);
-
-    let buffer = p_buffer as *mut u8;
-
-    (*userdata)
-        .output
-        .reserve((*userdata).output.len() + p_nb_bytes);
-    (*userdata)
-        .output
-        .extend_from_slice(slice::from_raw_parts(buffer, p_nb_bytes));
-
-    p_nb_bytes
-}
-
-pub unsafe extern "C" fn jpeg_opj_stream_skip_fn(p_nb_bytes: i64, p_user_data: *mut c_void) -> i64 {
-    let userdata = &mut *(p_user_data as *mut JpegUserData);
-    assert!(userdata.input_stream);
-
-    let n_imgsize = userdata.input.len();
-    let n_byteleft = (n_imgsize - userdata.offset) as i64;
-
-    let mut n_skip = p_nb_bytes;
-
-    if n_skip > n_byteleft {
-        n_skip = n_byteleft;
-    }
-
-    userdata.offset += n_skip as usize;
-    userdata.offset as i64
-}
-
-pub unsafe extern "C" fn jpeg_opj_stream_seek_fn(p_nb_bytes: i64, p_user_data: *mut c_void) -> i32 {
-    let userdata = &mut *(p_user_data as *mut JpegUserData);
-    assert!(userdata.input_stream);
-
-    let n_imgsize = userdata.input.len();
-    let n_seek = p_nb_bytes as usize;
-
-    if n_seek > n_imgsize {
-        0
-    } else {
-        userdata.offset = n_seek;
-        1
+    let input = &mut *(user_data as *mut Input);
+    match usize::try_from(position) {
+        Ok(position) if position <= input.input.len() => {
+            input.offset = position;
+            1
+        }
+        _ => 0,
     }
 }
 
@@ -136,83 +99,137 @@ impl Drop for OpjImage {
     }
 }
 
-pub fn extract_jpeg_data(raw_data: &[u8]) -> Result<Vec<i32>, GribberishError> {
-    let output_data: Vec<i32>;
+impl OpjImage {
+    /// The only component of a greyscale image.
+    fn component(&self) -> Result<&openjpeg_sys::opj_image_comp, GribberishError> {
+        // SAFETY: OpenJPEG hands out either null or a valid image, whose `comps` is null
+        // or an array of `numcomps`. The borrow keeps the image alive.
+        unsafe {
+            let image = self.0.as_ref().ok_or_else(|| error("no image"))?;
+            if image.numcomps != 1 {
+                return Err(error("expected a greyscale image"));
+            }
+            image.comps.as_ref().ok_or_else(|| error("no components"))
+        }
+    }
+}
 
+fn error(message: &str) -> GribberishError {
+    GribberishError::JpegError(message.into())
+}
+
+/// Decode a JPEG2000 code stream and scale its samples. The image may not have more than
+/// `max_points` pixels. The result has room for `capacity` values.
+pub fn extract_jpeg_data(
+    raw_data: &[u8],
+    max_points: usize,
+    capacity: usize,
+    scaling: Scaling,
+) -> Result<Vec<f64>, GribberishError> {
+    // Declared before the stream that points to it, so it is dropped after.
+    let mut input = Input {
+        input: raw_data,
+        offset: 0,
+    };
+
+    // SAFETY: every pointer passed to OpenJPEG is checked for null and stays valid until
+    // the guard owning it is dropped, and `input` outlives the stream.
     unsafe {
-        let parameters = &mut openjpeg_sys::opj_dparameters {
-            cp_reduce: 0,
-            cp_layer: 0,
-            infile: [0; 4096],
-            outfile: [0; 4096],
-            decod_format: 0,
-            cod_format: 0,
-            DA_x0: 0,
-            DA_x1: 0,
-            DA_y0: 0,
-            DA_y1: 0,
-            m_verbose: 0,
-            tile_index: 0,
-            nb_tile_to_decode: 0,
-            jpwl_correct: 0,
-            jpwl_exp_comps: 0,
-            jpwl_max_tiles: 0,
-            flags: 0,
-        } as *mut openjpeg_sys::opj_dparameters_t;
-        openjpeg_sys::opj_set_default_decoder_parameters(parameters);
+        let mut parameters: openjpeg_sys::opj_dparameters_t = std::mem::zeroed();
+        openjpeg_sys::opj_set_default_decoder_parameters(&mut parameters);
         let codec = OpjCodec(openjpeg_sys::opj_create_decompress(
             openjpeg_sys::CODEC_FORMAT::OPJ_CODEC_J2K,
         ));
-        openjpeg_sys::opj_setup_decoder(codec.0, parameters);
+        if codec.0.is_null() || openjpeg_sys::opj_setup_decoder(codec.0, &mut parameters) != 1 {
+            return Err(error("Failed to set up the JPEG decoder"));
+        }
 
-        let mut userdata = JpegUserData::new_input(raw_data);
         let stream = OpjStream(openjpeg_sys::opj_stream_default_create(1));
-        openjpeg_sys::opj_stream_set_read_function(stream.0, Some(jpeg_opj_stream_read_fn));
-        openjpeg_sys::opj_stream_set_write_function(stream.0, Some(jpeg_opj_stream_write_fn));
-        openjpeg_sys::opj_stream_set_skip_function(stream.0, Some(jpeg_opj_stream_skip_fn));
-        openjpeg_sys::opj_stream_set_seek_function(stream.0, Some(jpeg_opj_stream_seek_fn));
-
-        let userdata_ptr: *mut JpegUserData = &mut userdata;
-        openjpeg_sys::opj_stream_set_user_data_length(stream.0, raw_data.len().try_into().unwrap());
-        openjpeg_sys::opj_stream_set_user_data(stream.0, userdata_ptr as *mut c_void, None);
+        if stream.0.is_null() {
+            return Err(error("Failed to create the JPEG byte stream"));
+        }
+        openjpeg_sys::opj_stream_set_read_function(stream.0, Some(read));
+        openjpeg_sys::opj_stream_set_skip_function(stream.0, Some(skip));
+        openjpeg_sys::opj_stream_set_seek_function(stream.0, Some(seek));
+        openjpeg_sys::opj_stream_set_user_data_length(stream.0, raw_data.len() as u64);
+        openjpeg_sys::opj_stream_set_user_data(
+            stream.0,
+            &mut input as *mut Input as *mut c_void,
+            None,
+        );
 
         let mut image = OpjImage(null_mut());
         if openjpeg_sys::opj_read_header(stream.0, codec.0, &mut image.0) != 1 {
-            return Err(GribberishError::JpegError(
-                "Failed to decode JPEG byte stream header".into(),
-            ));
+            return Err(error("Failed to decode JPEG byte stream header"));
+        }
+
+        // A few hundred bytes can describe a huge image, so check it against the size
+        // of the field before OpenJPEG allocates room for it.
+        let header = image.component()?;
+        let points = (header.w as usize).saturating_mul(header.h as usize);
+        if points > max_points {
+            return Err(GribberishError::JpegError(format!(
+                "{}x{} image for a field of {max_points} points",
+                header.w, header.h
+            )));
         }
 
         if openjpeg_sys::opj_decode(codec.0, stream.0, image.0) != 1 {
-            return Err(GribberishError::JpegError(
-                "Failed to decode JPEG byte stream".into(),
-            ));
+            return Err(error("Failed to decode JPEG byte stream"));
         }
 
-        // Do things to the data
-        let comp = (*image.0).comps.offset(0);
-        let component_data = (*comp).data;
-        let mask = (1 << (*comp).prec) - 1;
-
-        let count = (*comp).w * (*comp).h;
-
-        let mut data = Vec::new();
-        for i in 0..count {
-            let index: isize = i.try_into().unwrap();
-            let data_point = *component_data.offset(index) & mask;
-            data.push(data_point);
+        let component = image.component()?;
+        let points = (component.w as usize).saturating_mul(component.h as usize);
+        if points == 0 || points > max_points || component.data.is_null() {
+            return Err(error("Unknown failure extracting JPEG data"));
         }
-        output_data = data;
+        // OpenJPEG allocates `w * h` samples for each decoded component.
+        let samples = std::slice::from_raw_parts(component.data, points);
+        let mask = u32::MAX >> 32u32.saturating_sub(component.prec).min(31);
 
-        // codec, stream, and image are dropped here, freeing the openjpeg
-        // resources on this path and on every early return above.
+        let mut values = try_zeroed(points, capacity)?;
+        for (value, &sample) in values.iter_mut().zip(samples) {
+            *value = scaling.apply((sample as u32 & mask) as f64);
+        }
+        Ok(values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_callbacks_stay_in_bounds() {
+        let data = [1u8, 2, 3, 4, 5];
+        let mut input = Input {
+            input: &data,
+            offset: 0,
+        };
+        let user_data = &mut input as *mut Input as *mut c_void;
+        let mut buffer = [0u8; 8];
+        let target = buffer.as_mut_ptr() as *mut c_void;
+        unsafe {
+            assert_eq!(read(target, 2, user_data), 2);
+            assert_eq!(skip(2, user_data), 2);
+            assert_eq!(skip(-1, user_data), -1);
+            assert_eq!(read(target, 8, user_data), 1);
+            assert_eq!(buffer[..2], [5, 2]);
+            assert_eq!(read(target, 8, user_data), usize::MAX);
+            assert_eq!(skip(1, user_data), -1);
+            assert_eq!(seek(6, user_data), 0);
+            assert_eq!(seek(-1, user_data), 0);
+            assert_eq!(seek(4, user_data), 1);
+            assert_eq!(skip(100, user_data), 1);
+            assert_eq!(read(target, 1, null_mut()), usize::MAX);
+        }
     }
 
-    if output_data.is_empty() {
-        Err(GribberishError::JpegError(
-            "Unknown failure extracting JPEG data".into(),
-        ))
-    } else {
-        Ok(output_data)
+    #[test]
+    fn garbage_is_an_error() {
+        let scaling = Scaling::new(0, 0, 0.0);
+        for data in [&[][..], &[0xff, 0x4f], &[0u8; 64]] {
+            assert!(extract_jpeg_data(data, 100, 0, scaling).is_err());
+        }
     }
 }

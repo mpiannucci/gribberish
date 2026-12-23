@@ -116,14 +116,16 @@ pub fn parse_noaa_index(
 
     // A message runs from its offset to the next distinct offset (entries at
     // the same offset are submessages of one message), or to the end of file.
-    let offsets: Vec<u64> = entries.iter().map(|e| e.offset).collect();
-    for (i, entry) in entries.iter_mut().enumerate() {
-        let end = offsets[i + 1..]
-            .iter()
-            .find(|&&o| o > entry.offset)
-            .copied()
-            .or(file_size);
+    // Going backwards, `following` keeps the offsets that could still end an earlier entry,
+    // nearest last, so that the time taken stays linear whatever order they are in.
+    let mut following: Vec<u64> = Vec::new();
+    for entry in entries.iter_mut().rev() {
+        while following.last().is_some_and(|&o| o <= entry.offset) {
+            following.pop();
+        }
+        let end = following.last().copied().or(file_size);
         entry.length = end.map(|e| e.saturating_sub(entry.offset));
+        following.push(entry.offset);
     }
 
     Ok(entries)

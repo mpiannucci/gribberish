@@ -7,7 +7,12 @@ use crate::error::GribberishError;
 use crate::utils::read_f32_from_bytes;
 use crate::{
     templates::template::{Template, TemplateType},
-    utils::{iter::ScaleGribValueIterator, read_u16_from_bytes},
+    utils::{
+        alloc::{try_filled, try_zeroed},
+        bits::{bits_to_bytes, unpack_fixed, MAX_WIDTH},
+        read_u16_from_bytes,
+        scaling::Scaling,
+    },
 };
 
 pub struct SimplePackingDataRepresentationTemplate {
@@ -76,26 +81,34 @@ impl DataRepresentationTemplate<f64> for SimplePackingDataRepresentationTemplate
     }
 
     fn unpack(&self, bits: &BitSlice<u8, Msb0>) -> Result<Vec<f64>, GribberishError> {
-        let bits_per_val: usize = self.bit_count().into();
-        if bits_per_val == 0 {
-            let count = DataRepresentationSection::from_data(&self.data).data_point_count();
+        self.unpack_bytes(&bits_to_bytes(bits), 0)
+    }
+
+    fn unpack_bytes(&self, data: &[u8], grid_points: usize) -> Result<Vec<f64>, GribberishError> {
+        let count = DataRepresentationSection::from_data(&self.data).data_point_count();
+        let width: usize = self.bit_count().into();
+        if width == 0 {
             // A zero bit width is a constant field: every value is the reference value,
             // without scaling. We match the NCEP g2c and ecCodes simple-packing decoders,
             // and the zero-group convention in the complex packing templates.
-            return Ok(vec![self.reference_value() as f64; count]);
+            return try_filled(self.reference_value() as f64, count, grid_points);
+        }
+        if width > MAX_WIDTH {
+            return Err(GribberishError::DataRepresentationTemplateError(format!(
+                "Unsupported simple packing width of {width} bits"
+            )));
         }
 
-        // `chunks` reports an exact length, so `collect` allocates once.
-        let values = bits
-            .chunks(bits_per_val)
-            .map(|value_bits| value_bits.load_be::<u32>())
-            .scale_value_by(
-                self.binary_scale_factor(),
-                self.decimal_scale_factor(),
-                self.reference_value(),
-            )
-            .collect();
-
+        // A short payload yields the values it holds; the caller compares that with
+        // the grid.
+        let count = count.min(data.len().saturating_mul(8) / width);
+        let scaling = Scaling::new(
+            self.binary_scale_factor(),
+            self.decimal_scale_factor(),
+            self.reference_value(),
+        );
+        let mut values = try_zeroed(count, grid_points)?;
+        unpack_fixed(data, width, &mut values, |raw| scaling.apply(raw as f64));
         Ok(values)
     }
 }

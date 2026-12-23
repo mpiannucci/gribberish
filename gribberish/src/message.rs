@@ -9,11 +9,10 @@ use crate::templates::product::tables::{
     TypeOfStatisticalProcessing,
 };
 use crate::utils::iter::projection::LatLngProjection;
-use bitvec::view::BitView;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use gribberish_types::Parameter;
 use std::collections::HashMap;
-use std::vec::Vec;
+use std::fmt::Write;
 
 pub fn scan_messages(data: &[u8]) -> HashMap<String, (usize, usize)> {
     let message_iter = MessageIterator::from_data(data, 0);
@@ -55,22 +54,18 @@ impl<'a> Iterator for MessageIterator<'a> {
 
     fn next(&mut self) -> std::option::Option<<Self as std::iter::Iterator>::Item> {
         // Scan forward to find the next GRIB magic header
-        while self.offset + 4 <= self.data.len() {
-            if &self.data[self.offset..self.offset + 4] == b"GRIB" {
+        while let Some(rest) = self.data.get(self.offset..).filter(|r| r.len() >= 4) {
+            if rest.starts_with(b"GRIB") {
                 // Found a potential GRIB message
-                match Message::from_data(self.data, self.offset) {
-                    Some(m) => {
-                        self.offset += m.len();
-                        return Some(m);
-                    }
-                    None => {
-                        // Failed to parse, skip past this "GRIB" and keep scanning
-                        self.offset += 1;
-                    }
+                if let Some(message) = Message::from_data(self.data, self.offset) {
+                    // A message is never shorter than its header, so this always
+                    // moves forward.
+                    self.offset = self.offset.saturating_add(message.len());
+                    return Some(message);
                 }
-            } else {
-                self.offset += 1;
             }
+            // Not a message: move past this byte and keep scanning
+            self.offset += 1;
         }
         None
     }
@@ -90,37 +85,29 @@ pub enum Message<'a> {
 
 impl<'a> Message<'a> {
     pub fn from_data(data: &'a [u8], offset: usize) -> Option<Message<'a>> {
-        // Check if there's enough data for GRIB header
-        if offset + 8 > data.len() {
-            return None;
-        }
-
-        // Check for GRIB magic
-        if &data[offset..offset + 4] != b"GRIB" {
+        let message = data.get(offset..)?;
+        if !message.starts_with(b"GRIB") {
             return None;
         }
 
         // Edition is at byte 7 (0-indexed)
-        let edition = data[offset + 7];
-
-        match edition {
+        match message.get(7)? {
             1 => {
                 // Parse as GRIB1
-                match Grib1Message::from_data(data, offset) {
-                    Ok(message) => Some(Message::Grib1 {
-                        data,
-                        offset,
-                        message,
-                    }),
-                    Err(_) => None,
-                }
+                let message = Grib1Message::from_data(data, offset).ok()?;
+                Some(Message::Grib1 {
+                    data,
+                    offset,
+                    message,
+                })
             }
             2 => {
-                // Parse as GRIB2 (existing logic)
-                let mut sections = SectionIterator { data, offset };
-
-                match sections.next() {
-                    Some(Section::Indicator(_)) => Some(Message::Grib2 { data, offset }),
+                // The sections are parsed on demand, but the message must at least be as
+                // long as its own header.
+                match Section::from_data(data, offset)? {
+                    Section::Indicator(indicator) if indicator.total_length() >= 16 => {
+                        Some(Message::Grib2 { data, offset })
+                    }
                     _ => None,
                 }
             }
@@ -142,114 +129,121 @@ impl<'a> Message<'a> {
         }
     }
 
+    /// The sections of this message, and no further: a section missing from it is not
+    /// picked up from the message after.
     pub fn sections(&self) -> SectionIterator<'_> {
-        match self {
-            Message::Grib1 { data, offset, .. } => SectionIterator {
-                data,
-                offset: *offset,
-            },
-            Message::Grib2 { data, offset } => SectionIterator {
-                data,
-                offset: *offset,
-            },
+        let (data, offset) = (self.byte_data(), self.byte_offset());
+        let end = offset.saturating_add(self.len()).min(data.len());
+        SectionIterator {
+            data: &data[..end],
+            offset,
         }
     }
 
     pub fn key(&self) -> Result<String, GribberishError> {
-        let time = self
-            .forecast_date()
-            .map(|t| format!(":{}", t.format("%Y%m%d%H%M")))
-            .unwrap_or("".into())
-            .to_string();
-        let var = self.variable_abbrev()?;
-        let derived_forecast_type = if let Some(dft) = self.derived_forecast_type()? {
-            dft.abbv()
-        } else {
-            "".into()
-        };
-        let generating_process = self.generating_process()?.to_string();
-        let statistical_process = self
-            .statistical_process_type()
-            .unwrap_or(None)
-            .map_or("".to_string(), |s| format!("{s} "));
-        let first_fixed_surface = self.first_fixed_surface()?;
-        let first_level = if first_fixed_surface.0 == FixedSurfaceType::Missing {
-            "".into()
-        } else {
-            let level_value = if let Some(value) = first_fixed_surface.1 {
-                format!("{:.0}", value)
-            } else {
-                "".into()
-            };
+        Ok(self.describe()?.key())
+    }
 
-            format!(
-                ":{level_value} in {}",
-                Parameter::from(first_fixed_surface.0).name
-            )
-        };
-
-        let second_fixed_surface = self.second_fixed_surface()?;
-        let second_level = if second_fixed_surface.0 == FixedSurfaceType::Missing {
-            "".into()
-        } else {
-            let level_value = if let Some(value) = second_fixed_surface.1 {
-                format!("{:.0}", value)
-            } else {
-                "".into()
-            };
-
-            format!(
-                ":{level_value} in {}",
-                Parameter::from(second_fixed_surface.0).name
-            )
-        };
-
-        // Include perturbation number for ensemble members
-        let perturbation = self
-            .perturbation_number()
-            .unwrap_or(None)
-            .map_or("".to_string(), |p| format!(":ens{p}"));
-
-        let percentile = self
-            .percentile_value()
-            .unwrap_or(None)
-            .map_or("".to_string(), |p| format!(":pctl{p}"));
-
-        let probability = match self.probability_type().unwrap_or(None) {
-            Some(pt) => {
-                let lower = self
-                    .probability_lower_limit()
-                    .unwrap_or(None)
-                    .map_or("".to_string(), |v| format!("_{v:.5}"));
-                let upper = self
-                    .probability_upper_limit()
-                    .unwrap_or(None)
-                    .map_or("".to_string(), |v| format!("_{v:.5}"));
-                format!(":probt{}{lower}{upper}", pt as u8)
+    /// Everything the product definition says about this message. Parsing it once is much
+    /// cheaper than going through the individual accessors.
+    pub(crate) fn describe(&self) -> Result<Description, GribberishError> {
+        match self {
+            Message::Grib1 { message, .. } => {
+                let (abbrev, name, unit) = message.parameter().ok_or_else(|| {
+                    GribberishError::MessageError("Parameter not found".to_string())
+                })?;
+                Ok(Description {
+                    parameter: Parameter { name, unit, abbrev },
+                    discipline: self.discipline()?,
+                    category: self.category()?,
+                    category_value: self.category_value()?,
+                    parameter_value: self.parameter_value()?,
+                    generating_process: self.generating_process()?,
+                    statistical_process: self.statistical_process_type()?,
+                    derived_forecast_type: self.derived_forecast_type()?,
+                    reference_date: self.reference_date(),
+                    forecast_date: self.forecast_date(),
+                    forecast_end_date: self.forecast_end_date()?,
+                    time_unit: self.time_unit()?,
+                    time_increment_unit: self.time_increment_unit()?,
+                    time_interval: self.time_interval()?,
+                    time_increment_interval: self.time_increment_interval()?,
+                    first_fixed_surface: self.first_fixed_surface()?,
+                    second_fixed_surface: self.second_fixed_surface()?,
+                    perturbation_number: self.perturbation_number()?,
+                    number_of_ensemble_members: self.number_of_ensemble_members()?,
+                    percentile_value: self.percentile_value()?,
+                    probability_type: self.probability_type()?,
+                    forecast_probability_number: self.forecast_probability_number()?,
+                    probability_lower_limit: self.probability_lower_limit()?,
+                    probability_upper_limit: self.probability_upper_limit()?,
+                    is_anomaly: self.is_anomaly()?,
+                    wave_period_range: self.wave_period_range()?,
+                })
             }
-            None => "".to_string(),
-        };
-
-        let anomaly = if self.is_anomaly().unwrap_or(false) {
-            ":anom"
-        } else {
-            ""
-        };
-
-        // Wave period band (templates 4.103/4.104) - distinguishes otherwise identical
-        // period-banded significant wave height messages from one another.
-        let wave_period = match self.wave_period_range().unwrap_or(None) {
-            Some((lower, upper)) => {
-                let lower = lower.map_or("".to_string(), |v| format!("{v:.0}"));
-                let upper = upper.map_or("".to_string(), |v| format!("{v:.0}"));
-                format!(":per{lower}-{upper}s")
+            Message::Grib2 { .. } => {
+                let product = self.product_template()?;
+                let centre = self.originating_centre()?;
+                let discipline = self.discipline()?;
+                let reference_date = self.reference_date();
+                let category_value = product.category_value();
+                let parameter_value = product.parameter_value();
+                let probability_type = product.probability_type();
+                let mut parameter = resolve_parameter(
+                    centre,
+                    discipline.clone() as u8,
+                    category_value,
+                    parameter_value,
+                );
+                if probability_type.is_some() {
+                    parameter.unit = PROBABILITY_UNIT.to_string();
+                }
+                Ok(Description {
+                    parameter,
+                    category: parameters::category(
+                        centre,
+                        discipline.clone() as u8,
+                        category_value,
+                    )
+                    .to_owned(),
+                    discipline,
+                    category_value,
+                    parameter_value,
+                    generating_process: product.generating_process(),
+                    statistical_process: product.statistical_process_type(),
+                    derived_forecast_type: product.derived_forecast_type(),
+                    forecast_date: reference_date
+                        .clone()
+                        .map(|date| product.forecast_datetime(date)),
+                    forecast_end_date: reference_date
+                        .as_ref()
+                        .ok()
+                        .and_then(|&date| product.forecast_end_datetime(date)),
+                    reference_date,
+                    time_unit: product.time_unit(),
+                    time_increment_unit: product.time_increment_unit(),
+                    time_interval: product.time_interval(),
+                    time_increment_interval: product.time_increment_interval(),
+                    first_fixed_surface: (
+                        product.first_fixed_surface_type(),
+                        product.first_fixed_surface_value(),
+                    ),
+                    second_fixed_surface: (
+                        product.second_fixed_surface_type(),
+                        product.second_fixed_surface_value(),
+                    ),
+                    perturbation_number: product.perturbation_number(),
+                    number_of_ensemble_members: product.number_of_ensemble_members(),
+                    percentile_value: product.percentile_value(),
+                    probability_type,
+                    forecast_probability_number: product.forecast_probability_number(),
+                    probability_lower_limit: product.probability_lower_limit(),
+                    probability_upper_limit: product.probability_upper_limit(),
+                    is_anomaly: product.is_anomaly(),
+                    wave_period_range: product.wave_period_range(),
+                })
             }
-            None => "".to_string(),
-        };
-
-        Ok(format!(
-            "{var}{time}{first_level}{second_level}{perturbation}{percentile}{probability}{wave_period}{anomaly}:{statistical_process}{generating_process}{derived_forecast_type}"
-        ))
+        }
     }
 
     pub fn variable_names(messages: Vec<Message>) -> Vec<Option<String>> {
@@ -292,10 +286,11 @@ impl<'a> Message<'a> {
     pub fn len(&self) -> usize {
         match self {
             Message::Grib1 { message, .. } => message.length(),
-            Message::Grib2 { .. } => match self.sections().next() {
-                Some(Section::Indicator(i)) => i.total_length() as usize,
-                Some(_) => 0,
-                None => 0,
+            Message::Grib2 { data, offset } => match Section::from_data(data, *offset) {
+                Some(Section::Indicator(i)) => {
+                    usize::try_from(i.total_length()).unwrap_or(usize::MAX)
+                }
+                _ => 0,
             },
         }
     }
@@ -311,13 +306,12 @@ impl<'a> Message<'a> {
     pub fn discipline(&self) -> Result<Discipline, GribberishError> {
         match self {
             Message::Grib1 { .. } => Ok(Discipline::Meteorological),
-            Message::Grib2 { .. } => match self.sections().next().unwrap() {
-                Section::Indicator(indicator) => Ok(indicator.discipline()),
+            Message::Grib2 { .. } => match self.sections().next() {
+                Some(Section::Indicator(indicator)) => Ok(indicator.discipline()),
                 _ => Err(GribberishError::MessageError(
                     "Indicator section not found when reading discipline".into(),
                 )),
-            }
-            .clone(),
+            },
         }
     }
 
@@ -441,8 +435,7 @@ impl<'a> Message<'a> {
         let category = product_template.category_value();
         let number = product_template.parameter_value();
 
-        Ok(parameters::parameter(centre, discipline, category, number)
-            .unwrap_or_else(|| parameters::unknown_parameter(discipline, category, number)))
+        Ok(resolve_parameter(centre, discipline, category, number))
     }
 
     pub fn category(&self) -> Result<String, GribberishError> {
@@ -524,11 +517,8 @@ impl<'a> Message<'a> {
                 Ok(unit)
             }
             Message::Grib2 { .. } => {
-                // Probability products (templates 4.5 and 4.9) carry the
-                // parameter the threshold applies to, but their values are
-                // percentages rather than that parameter's unit.
                 if self.probability_type()?.is_some() {
-                    return Ok("%".to_string());
+                    return Ok(PROBABILITY_UNIT.to_string());
                 }
                 let parameter = self.parameter()?;
                 Ok(parameter.unit)
@@ -545,14 +535,16 @@ impl<'a> Message<'a> {
                 let reference_date = unwrap_or_return!(
                     self.sections().find_map(|s| match s {
                         Section::Identification(identification) =>
-                            Some(identification.reference_date()),
+                            Some(identification.try_reference_date()),
                         _ => None,
                     }),
                     GribberishError::MessageError(
                         "Identification section not found when reading reference date".into()
                     )
                 );
-                Ok(reference_date)
+                reference_date.ok_or_else(|| {
+                    GribberishError::MessageError("Reference date does not exist".into())
+                })
             }
         }
     }
@@ -900,6 +892,27 @@ impl<'a> Message<'a> {
         Ok(data_representation.data_point_count())
     }
 
+    /// How many values [`data`](Self::data) returns, including missing ones. A message
+    /// of a few hundred bytes can claim billions, so check this before decoding data from
+    /// an untrusted source whose size is known.
+    pub fn grid_point_count(&self) -> Result<usize, GribberishError> {
+        match self {
+            Message::Grib1 { message, .. } => {
+                let (ni, nj) = message.grid_shape();
+                Ok(ni.saturating_mul(nj))
+            }
+            Message::Grib2 { .. } => self
+                .sections()
+                .find_map(|s| match s {
+                    Section::GridDefinition(grid) => Some(grid.data_point_count()),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    GribberishError::MessageError("Grid definition section not found".into())
+                }),
+        }
+    }
+
     pub fn has_bitmap(&self) -> bool {
         let bitmap_section = self.sections().find_map(|s| match s {
             Section::Bitmap(bitmap_section) => Some(bitmap_section),
@@ -912,72 +925,182 @@ impl<'a> Message<'a> {
         }
     }
 
+    /// Decode the message's values, one for each grid point, with NaN for missing ones.
+    ///
+    /// A message whose payload holds fewer values than its grid has points is an error.
     pub fn data(&self) -> Result<Vec<f64>, GribberishError> {
-        match self {
-            Message::Grib1 { message, .. } => message.data().map_err(GribberishError::MessageError),
-            Message::Grib2 { .. } => {
-                let data_section = unwrap_or_return!(
-                    self.sections().find_map(|s| match s {
-                        Section::Data(data_section) => Some(data_section),
-                        _ => None,
-                    }),
-                    GribberishError::MessageError(
-                        "Data section not found when reading message data".into()
-                    )
-                );
+        let missing_section = |name: &str| {
+            GribberishError::MessageError(format!(
+                "{name} section not found when reading message data"
+            ))
+        };
 
-                let raw_packed_data = data_section.raw_data_array().view_bits();
+        if let Message::Grib1 { message, .. } = self {
+            return message.data().map_err(GribberishError::MessageError);
+        }
 
-                let data_representation_section = unwrap_or_return!(
-                    self.sections().find_map(|s| match s {
-                        Section::DataRepresentation(data_representation_section) =>
-                            Some(data_representation_section),
-                        _ => None,
-                    }),
-                    GribberishError::MessageError(
-                        "Data representation section not found when reading message data".into()
-                    )
-                );
-
-                let data_representation_template = unwrap_or_return!(
-                    data_representation_section.data_representation_template(),
-                    GribberishError::MessageError(
-                        "Failed to unpack the data representation template".into()
-                    )
-                );
-
-                let scaled_unpacked_data = data_representation_template.unpack(raw_packed_data)?;
-
-                let bitmap_section = unwrap_or_return!(
-                    self.sections().find_map(|s| match s {
-                        Section::Bitmap(bitmap_section) => Some(bitmap_section),
-                        _ => None,
-                    }),
-                    GribberishError::MessageError(
-                        "Bitmap section not found when reading message data".into()
-                    )
-                );
-
-                let mut data = if bitmap_section.has_bitmap() {
-                    bitmap_section.map_data(scaled_unpacked_data)
-                } else {
-                    scaled_unpacked_data
-                };
-
-                let count = unwrap_or_return!(
-                    self.sections().find_map(|s| match s {
-                        Section::GridDefinition(grid_definition) => {
-                            Some(grid_definition.data_point_count())
-                        }
-                        _ => None,
-                    }),
-                    GribberishError::MessageError(
-                        "Grid definition section not found when reading message data".into()
-                    )
-                );
-                data.resize(count, 0.0);
-                Ok(data)
+        // The first section of each kind describes the message.
+        let (mut grid, mut representation, mut bitmap, mut packed) = (None, None, None, None);
+        for section in self.sections() {
+            match section {
+                Section::GridDefinition(s) if grid.is_none() => grid = Some(s),
+                Section::DataRepresentation(s) if representation.is_none() => {
+                    representation = Some(s)
+                }
+                Section::Bitmap(s) if bitmap.is_none() => bitmap = Some(s),
+                Section::Data(s) if packed.is_none() => packed = Some(s),
+                _ => {}
             }
         }
+        let packed = packed.ok_or_else(|| missing_section("Data"))?;
+        let representation =
+            representation.ok_or_else(|| missing_section("Data representation"))?;
+        let bitmap = bitmap.ok_or_else(|| missing_section("Bitmap"))?;
+        let points = grid
+            .ok_or_else(|| missing_section("Grid definition"))?
+            .data_point_count();
+
+        // Checked before decoding, so that the number of points can be trusted to be in
+        // proportion to the size of the message when there is a bitmap.
+        if bitmap.has_bitmap() && bitmap.raw_bitmap_data().len() < points.div_ceil(8) {
+            return Err(GribberishError::MessageError(format!(
+                "Bitmap is too short for {points} grid points"
+            )));
+        }
+
+        let template = representation
+            .data_representation_template()
+            .ok_or_else(|| {
+                GribberishError::MessageError(
+                    "Failed to unpack the data representation template".into(),
+                )
+            })?;
+        let mut values = template.unpack_bytes(packed.raw_data_array(), points)?;
+
+        if bitmap.has_bitmap() {
+            return Ok(bitmap.map_points(values, points));
+        }
+        if values.len() < points {
+            return Err(GribberishError::MessageError(format!(
+                "Data section holds {} values for {points} grid points",
+                values.len()
+            )));
+        }
+        values.truncate(points);
+        Ok(values)
+    }
+}
+
+/// Probability products (templates 4.5 and 4.9) carry the parameter the threshold applies
+/// to, but their values are percentages rather than that parameter's unit.
+const PROBABILITY_UNIT: &str = "%";
+
+fn resolve_parameter(centre: u16, discipline: u8, category: u8, number: u8) -> Parameter {
+    parameters::parameter(centre, discipline, category, number)
+        .unwrap_or_else(|| parameters::unknown_parameter(discipline, category, number))
+}
+
+/// What a message's product definition says about it. See [`Message::describe`].
+pub(crate) struct Description {
+    pub parameter: Parameter,
+    pub discipline: Discipline,
+    pub category: String,
+    pub category_value: u8,
+    pub parameter_value: u8,
+    pub generating_process: GeneratingProcess,
+    pub statistical_process: Option<TypeOfStatisticalProcessing>,
+    pub derived_forecast_type: Option<DerivedForecastType>,
+    pub reference_date: Result<DateTime<Utc>, GribberishError>,
+    pub forecast_date: Result<DateTime<Utc>, GribberishError>,
+    pub forecast_end_date: Option<DateTime<Utc>>,
+    pub time_unit: TimeUnit,
+    pub time_increment_unit: Option<TimeUnit>,
+    pub time_interval: i32,
+    pub time_increment_interval: Option<u32>,
+    pub first_fixed_surface: (FixedSurfaceType, Option<f64>),
+    pub second_fixed_surface: (FixedSurfaceType, Option<f64>),
+    pub perturbation_number: Option<u8>,
+    pub number_of_ensemble_members: Option<u8>,
+    pub percentile_value: Option<u8>,
+    pub probability_type: Option<ProbabilityType>,
+    pub forecast_probability_number: Option<u8>,
+    pub probability_lower_limit: Option<f64>,
+    pub probability_upper_limit: Option<f64>,
+    pub is_anomaly: bool,
+    pub wave_period_range: Option<WavePeriodRange>,
+}
+
+impl Description {
+    /// A string that tells the messages of a file apart.
+    pub fn key(&self) -> String {
+        // Writing to a `String` cannot fail.
+        self.write_key().unwrap_or_default()
+    }
+
+    fn write_key(&self) -> Result<String, std::fmt::Error> {
+        let mut key = String::with_capacity(96);
+        key.push_str(&self.parameter.abbrev);
+        if let Ok(date) = &self.forecast_date {
+            write!(
+                key,
+                ":{:04}{:02}{:02}{:02}{:02}",
+                date.year(),
+                date.month(),
+                date.day(),
+                date.hour(),
+                date.minute()
+            )?;
+        }
+        for (surface, value) in [&self.first_fixed_surface, &self.second_fixed_surface] {
+            if *surface == FixedSurfaceType::Missing {
+                continue;
+            }
+            key.push(':');
+            if let Some(value) = value {
+                write!(key, "{value:.0}")?;
+            }
+            write!(key, " in {}", surface.name())?;
+        }
+        // Include perturbation number for ensemble members
+        if let Some(number) = self.perturbation_number {
+            write!(key, ":ens{number}")?;
+        }
+        if let Some(percentile) = self.percentile_value {
+            write!(key, ":pctl{percentile}")?;
+        }
+        if let Some(probability_type) = &self.probability_type {
+            write!(key, ":probt{}", probability_type.clone() as u8)?;
+            for limit in [self.probability_lower_limit, self.probability_upper_limit]
+                .into_iter()
+                .flatten()
+            {
+                write!(key, "_{limit:.5}")?;
+            }
+        }
+        // Wave period band (templates 4.103/4.104) - distinguishes otherwise identical
+        // period-banded significant wave height messages from one another.
+        if let Some((lower, upper)) = self.wave_period_range {
+            key.push_str(":per");
+            if let Some(lower) = lower {
+                write!(key, "{lower:.0}")?;
+            }
+            key.push('-');
+            if let Some(upper) = upper {
+                write!(key, "{upper:.0}")?;
+            }
+            key.push('s');
+        }
+        if self.is_anomaly {
+            key.push_str(":anom");
+        }
+        key.push(':');
+        if let Some(statistical_process) = &self.statistical_process {
+            write!(key, "{statistical_process} ")?;
+        }
+        write!(key, "{}", self.generating_process)?;
+        if let Some(derived_forecast_type) = &self.derived_forecast_type {
+            key.push_str(&derived_forecast_type.abbv());
+        }
+        Ok(key)
     }
 }

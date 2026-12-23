@@ -5,7 +5,7 @@ use gribberish::message::Message;
 use gribberish::message_metadata::{scan_message_metadata, MessageMetadata};
 use gribberish::templates::product::product_template::WavePeriodRange;
 use numpy::{PyArray, PyArray1};
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDateTime, PyList, PyTzInfo};
 
@@ -171,8 +171,14 @@ impl GribMessageMetadata {
         adjust_longitude_range: bool,
         north_up: bool,
     ) -> (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>) {
-        let (lat, lng) = self.inner.latlng_adjusted(adjust_longitude_range, north_up);
+        let (lat, lng) = py.detach(|| self.inner.latlng_adjusted(adjust_longitude_range, north_up));
         (PyArray::from_vec(py, lat), PyArray::from_vec(py, lng))
+    }
+
+    /// The lengths of the two arrays `latlng` returns, without computing them.
+    #[getter]
+    fn latlng_lengths(&self) -> (usize, usize) {
+        self.inner.projector.lat_lng_lengths()
     }
 
     fn xy<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>) {
@@ -183,7 +189,7 @@ impl GribMessageMetadata {
 
 #[pyclass]
 pub struct GribMessage {
-    offset: usize,
+    /// The bytes of this message alone
     raw_data: Vec<u8>,
     #[pyo3(get)]
     pub metadata: GribMessageMetadata,
@@ -192,36 +198,62 @@ pub struct GribMessage {
 #[pymethods]
 impl GribMessage {
     fn data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        parse_grib_array(py, &self.raw_data, self.offset, false, false)
+        parse_grib_array(py, &self.raw_data, 0, false, false, None)
     }
 }
 
+/// Decode one message. When `expected_len` is given, a message with any other number of
+/// grid points raises a `ValueError` before it is decoded, so that a small message
+/// claiming a huge grid cannot exhaust memory.
 #[pyfunction]
-#[pyo3(signature = (data, offset, adjust_longitude_range=false, north_up=false))]
+#[pyo3(signature = (data, offset, adjust_longitude_range=false, north_up=false, expected_len=None))]
 pub fn parse_grib_array<'py>(
     py: Python<'py>,
     data: &[u8],
     offset: usize,
     adjust_longitude_range: bool,
     north_up: bool,
+    expected_len: Option<usize>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    // `data` borrows an immutable `bytes`, so other threads can run while it is decoded.
+    let values =
+        py.detach(|| decode_values(data, offset, adjust_longitude_range, north_up, expected_len))?;
+    Ok(PyArray::from_vec(py, values))
+}
+
+fn decode_values(
+    data: &[u8],
+    offset: usize,
+    adjust_longitude_range: bool,
+    north_up: bool,
+    expected_len: Option<usize>,
+) -> PyResult<Vec<f64>> {
     let message = Message::from_data(data, offset)
         .ok_or_else(|| PyTypeError::new_err("Failed to read GRIB message"))?;
+    if let Some(expected) = expected_len {
+        let count = message
+            .grid_point_count()
+            .map_err(|e| PyTypeError::new_err(format!("Failed to size GRIB data: {e}")))?;
+        if count != expected {
+            return Err(PyValueError::new_err(format!(
+                "GRIB message holds {count} grid points, but {expected} were expected"
+            )));
+        }
+    }
     let values = message
         .data()
         .map_err(|e| PyTypeError::new_err(format!("Failed to decode GRIB data: {e}")))?;
     // The projector decides eligibility for both adjustments so data and
     // coordinates stay aligned; each is a no-op on ineligible grids. Build the
     // projector only when at least one is requested.
-    let values = if adjust_longitude_range || north_up {
+    if adjust_longitude_range || north_up {
         let projector = message
             .latlng_projector()
             .map_err(|e| PyTypeError::new_err(format!("Failed to build projection: {e}")))?;
-        projector.adjust_data(values, adjust_longitude_range, north_up)
+        Ok(projector.adjust_data(values, adjust_longitude_range, north_up))
     } else {
-        values
-    };
-    Ok(PyArray::from_vec(py, values))
+        Ok(values)
+    }
 }
 
 /// Wrap a global 0–360° longitude coordinate to a monotonic −180…180° axis,
@@ -256,8 +288,7 @@ pub fn parse_grib_message(data: &[u8], offset: usize) -> PyResult<GribMessage> {
             let metadata = MessageMetadata::try_from(&m)
                 .map_err(|e| PyTypeError::new_err(format!("Failed to parse metadata: {e}")))?;
             Ok(GribMessage {
-                offset,
-                raw_data: data.to_vec(),
+                raw_data: data[offset..offset + m.len()].to_vec(),
                 metadata: GribMessageMetadata { inner: metadata },
             })
         }
@@ -268,6 +299,7 @@ pub fn parse_grib_message(data: &[u8], offset: usize) -> PyResult<GribMessage> {
 #[pyfunction]
 #[pyo3(signature = (data, drop_variables=None))]
 pub fn parse_grib_mapping<'py>(
+    py: Python<'py>,
     data: &[u8],
     drop_variables: Option<Bound<'py, PyList>>,
 ) -> HashMap<String, (usize, usize, GribMessageMetadata)> {
@@ -280,7 +312,7 @@ pub fn parse_grib_mapping<'py>(
         Vec::new()
     };
 
-    scan_message_metadata(data)
+    py.detach(|| scan_message_metadata(data))
         .into_iter()
         .filter_map(|(k, v)| {
             let message: GribMessageMetadata = GribMessageMetadata { inner: v.2 };

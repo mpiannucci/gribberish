@@ -1,5 +1,5 @@
 use crate::templates::template::{Template, TemplateType};
-use crate::utils::{read_i32_from_bytes, read_u16_from_bytes, read_u32_from_bytes};
+use crate::utils::{read_datetime_from_bytes, read_i32_from_bytes, read_u32_from_bytes};
 use chrono::prelude::*;
 
 use super::product_template::ProductTemplate;
@@ -59,17 +59,19 @@ impl PercentileHorizontalTimeIntervalTemplate {
     }
 
     // Time interval fields start at octet 36
+    /// # Panics
+    ///
+    /// If the file holds a date that does not exist. Use
+    /// [`try_valid_end_date`](Self::try_valid_end_date) for untrusted files.
     pub fn valid_end_date(&self) -> DateTime<Utc> {
-        let data = self.data();
-        let year = read_u16_from_bytes(data, 35).unwrap_or(0) as i32;
-        let month = data.get(37).copied().unwrap_or(0) as u32;
-        let day = data.get(38).copied().unwrap_or(0) as u32;
-        let hour = data.get(39).copied().unwrap_or(0) as u32;
-        let minute = data.get(40).copied().unwrap_or(0) as u32;
-        let second = data.get(41).copied().unwrap_or(0) as u32;
+        self.try_valid_end_date()
+            .expect("end of time interval does not exist")
+    }
 
-        Utc.with_ymd_and_hms(year, month, day, hour, minute, second)
-            .unwrap()
+    /// The end of the time interval, or `None` if the file holds a date that does not
+    /// exist.
+    pub fn try_valid_end_date(&self) -> Option<DateTime<Utc>> {
+        read_datetime_from_bytes(self.data(), 35)
     }
 
     pub fn number_of_time_ranges(&self) -> u8 {
@@ -123,7 +125,7 @@ impl ProductTemplate for PercentileHorizontalTimeIntervalTemplate {
     }
 
     fn forecast_end_datetime(&self, _reference_date: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        Some(self.valid_end_date())
+        self.try_valid_end_date()
     }
 
     fn first_fixed_surface_type(&self) -> FixedSurfaceType {

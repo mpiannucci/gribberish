@@ -14,6 +14,7 @@ use crate::{
 
 use super::{
     earth_shape::EarthShapeDefinition,
+    grid_definition_template::check_grid_size,
     tables::{ScanningMode, ScanningModeFlags},
     GridDefinitionTemplate,
 };
@@ -168,7 +169,7 @@ impl GridDefinitionTemplate for MercatorTemplate {
     }
 
     fn grid_point_count(&self) -> usize {
-        (self.number_of_points_on_x_axis() * self.number_of_points_on_y_axis()) as usize
+        self.x_count().saturating_mul(self.y_count())
     }
 
     fn is_regular_grid(&self) -> bool {
@@ -184,6 +185,7 @@ impl GridDefinitionTemplate for MercatorTemplate {
     }
 
     fn projector(&self) -> Result<LatLngProjection, GribberishError> {
+        check_grid_size(self.x_count(), self.y_count())?;
         let projection = self.projection()?;
         let start_lng = wrap_longitude(self.longitude_of_first_grid_point());
         let (start_x, start_y) = projection

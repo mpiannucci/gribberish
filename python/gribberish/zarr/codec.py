@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from math import prod
 from typing import Self
 
 from gribberish import parse_grib_array, parse_grib_message_metadata
@@ -7,6 +8,15 @@ from zarr.core.array_spec import ArraySpec
 from zarr.core.buffer import Buffer, NDArrayLike, NDBuffer
 from zarr.core.common import JSON, parse_named_configuration
 from zarr.registry import register_codec
+
+
+def _check_chunk_length(length: int, shape: tuple[int, ...]) -> None:
+    """Reject a message whose grid does not fill its chunk before computing anything
+    for each point: a message of a few hundred bytes can claim billions of them."""
+    if length != prod(shape):
+        raise ValueError(
+            f"GRIB message holds {length} values, but the chunk shape {shape} holds {prod(shape)}"
+        )
 
 
 @dataclass(frozen=True)
@@ -71,11 +81,19 @@ class GribberishCodec(ArrayBytesCodec):
 
         if self.var == 'latitude' or self.var == 'longitude':
             message = parse_grib_message_metadata(chunk_bytes, 0)
+            lat_len, lng_len = message.latlng_lengths
+            _check_chunk_length(
+                lat_len if self.var == 'latitude' else lng_len, chunk_spec.shape
+            )
             lat, lng = message.latlng(self.adjust_longitude_range, self.north_up)
             data: NDArrayLike = lat if self.var == 'latitude' else lng
         else:
             data: NDArrayLike = parse_grib_array(
-                chunk_bytes, 0, self.adjust_longitude_range, self.north_up
+                chunk_bytes,
+                0,
+                self.adjust_longitude_range,
+                self.north_up,
+                expected_len=prod(chunk_spec.shape),
             )
 
         if (native_dtype := chunk_spec.dtype.to_native_dtype()) != data.dtype:

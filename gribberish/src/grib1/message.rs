@@ -9,6 +9,8 @@ use super::{
     parameters::{get_level_type_info, get_parameter},
     product_definition::Grib1ProductDefinitionSection,
 };
+use crate::utils::bitmap::{count_present, expand};
+use crate::utils::read_u24_from_bytes;
 use chrono::{DateTime, Utc};
 
 #[derive(Debug, Clone)]
@@ -24,69 +26,43 @@ pub struct Grib1Message {
 impl Grib1Message {
     /// Parse a GRIB1 message from data
     pub fn from_data(data: &[u8], offset: usize) -> Result<Self, String> {
-        if data.len() < offset + 8 {
-            return Err("Data too short for GRIB1 message".to_string());
-        }
+        let message = data
+            .get(offset..)
+            .ok_or("Data too short for GRIB1 message")?;
 
         // Section 0: Indicator
-        let indicator = Grib1IndicatorSection::from_data(&data[offset..])?;
-        let total_length = indicator.total_length();
+        let total_length = Grib1IndicatorSection::from_data(message)?.total_length();
+        let message = message
+            .get(..total_length)
+            .ok_or("Incomplete GRIB1 message")?;
 
-        if data.len() < offset + total_length {
-            return Err("Incomplete GRIB1 message".to_string());
-        }
+        // Find every section before parsing any, because parsing copies them.
+        let mut rest = message.get(8..).ok_or("Message too short for PDS")?;
 
-        let msg_data = &data[offset..offset + total_length];
-        let mut pos = 8; // After indicator section
-
-        // Section 1: Product Definition Section (PDS)
-        if pos + 3 > msg_data.len() {
-            return Err("Message too short for PDS".to_string());
-        }
-
-        let pds_length = read_24bit(&msg_data[pos..pos + 3]);
-        let pds = Grib1ProductDefinitionSection::from_data(&msg_data[pos..pos + pds_length])?;
-        pos += pds_length;
+        // Section 1: Product Definition Section (PDS), whose octet 8 says which of the
+        // optional sections follow
+        let pds = take_section(&mut rest, "PDS")?;
+        let present = *pds.get(7).ok_or("PDS too short")?;
 
         // Section 2: Grid Description Section (GDS) - optional
-        let grid = if pds.has_gds() {
-            if pos + 3 > msg_data.len() {
-                return Err("Message too short for GDS".to_string());
-            }
-
-            let gds_length = read_24bit(&msg_data[pos..pos + 3]);
-            let grid = Grib1Grid::from_data(&msg_data[pos..pos + gds_length])?;
-            pos += gds_length;
-            Some(grid)
-        } else {
-            None
+        let gds = match present & 0x80 {
+            0 => None,
+            _ => Some(take_section(&mut rest, "GDS")?),
         };
 
         // Section 3: Bitmap Section (BMS) - optional
-        let bitmap = if pds.has_bms() {
-            if pos + 3 > msg_data.len() {
-                return Err("Message too short for BMS".to_string());
-            }
-
-            let bms_length = read_24bit(&msg_data[pos..pos + 3]);
-            let bitmap = Grib1BitmapSection::from_data(&msg_data[pos..pos + bms_length])?;
-            pos += bms_length;
-            Some(bitmap)
-        } else {
-            None
+        let bms = match present & 0x40 {
+            0 => None,
+            _ => Some(take_section(&mut rest, "BMS")?),
         };
 
         // Section 4: Binary Data Section (BDS)
-        if pos + 3 > msg_data.len() {
-            return Err("Message too short for BDS".to_string());
-        }
+        let bds = take_section(&mut rest, "BDS")?;
 
-        let bds_length = read_24bit(&msg_data[pos..pos + 3]);
-        if pos + bds_length > msg_data.len() {
-            return Err("Incomplete BDS".to_string());
-        }
-
-        let bds = Grib1BinaryDataSection::from_data(&msg_data[pos..pos + bds_length])?;
+        let grid = gds.map(Grib1Grid::from_data).transpose()?;
+        let pds = Grib1ProductDefinitionSection::from_data(pds)?;
+        let bitmap = bms.map(Grib1BitmapSection::from_data).transpose()?;
+        let bds = Grib1BinaryDataSection::from_data(bds)?;
 
         Ok(Grib1Message {
             pds,
@@ -192,28 +168,31 @@ impl Grib1Message {
     /// Extract data values
     pub fn data(&self) -> Result<Vec<f64>, String> {
         let (ni, nj) = self.grid_shape();
-        let num_points = ni * nj;
+        let num_points = ni.saturating_mul(nj);
 
         if num_points == 0 {
             return Err("Grid dimensions not available".to_string());
         }
 
-        // Build bitmap if present
-        let bitmap_vec: Option<Vec<bool>> = self
-            .bitmap
-            .as_ref()
-            .map(|bms| (0..num_points).map(|i| bms.is_valid(i)).collect());
-
-        let mut values = self.bds.unpack_data(num_points, bitmap_vec.as_deref())?;
+        let mut values = match self.bitmap.as_ref().and_then(|bms| bms.bitmap()) {
+            None => self.bds.unpack(num_points, 0)?,
+            Some(bitmap) => {
+                if bitmap.len() < num_points.div_ceil(8) {
+                    return Err(format!("Bitmap is too short for {num_points} grid points"));
+                }
+                let present = count_present(bitmap, num_points);
+                let mut values = self.bds.unpack(present, num_points)?;
+                expand(&mut values, bitmap, num_points, present);
+                values
+            }
+        };
 
         // Apply decimal scale factor: Y_final = Y_unpacked / 10^D
         let decimal_scale = self.pds.decimal_scale_factor();
         if decimal_scale != 0 {
             let scale_divisor = 10_f64.powi(decimal_scale as i32);
             for value in values.iter_mut() {
-                if !value.is_nan() {
-                    *value /= scale_divisor;
-                }
+                *value /= scale_divisor;
             }
         }
 
@@ -246,9 +225,16 @@ impl Grib1Message {
     }
 }
 
-/// Helper to read 24-bit unsigned integer
-fn read_24bit(data: &[u8]) -> usize {
-    ((data[0] as usize) << 16) | ((data[1] as usize) << 8) | (data[2] as usize)
+/// Split a section, which starts with its 24-bit length, off the front of `rest`.
+fn take_section<'a>(rest: &mut &'a [u8], name: &str) -> Result<&'a [u8], String> {
+    let length = read_u24_from_bytes(rest, 0)
+        .ok_or_else(|| format!("Message too short for {name}"))? as usize;
+    if length > rest.len() {
+        return Err(format!("Incomplete {name}"));
+    }
+    let (section, after) = rest.split_at(length);
+    *rest = after;
+    Ok(section)
 }
 
 #[cfg(test)]
@@ -256,11 +242,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_read_24bit() {
-        let data = [0x00, 0x01, 0x00];
-        assert_eq!(read_24bit(&data), 256);
-
-        let data = [0x01, 0x00, 0x00];
-        assert_eq!(read_24bit(&data), 65536);
+    fn sections_are_split_by_length() {
+        let data = [0, 0, 5, 1, 2, 0, 0, 3, 0, 0, 9];
+        let mut rest = &data[..];
+        assert_eq!(take_section(&mut rest, "PDS").unwrap(), [0, 0, 5, 1, 2]);
+        assert_eq!(take_section(&mut rest, "GDS").unwrap(), [0, 0, 3]);
+        assert!(take_section(&mut rest, "BMS").is_err());
+        assert!(take_section(&mut &data[..2], "PDS").is_err());
     }
 }

@@ -36,6 +36,12 @@ impl Grib1BitmapSection {
         ((self.data[4] as u16) << 8) | (self.data[5] as u16)
     }
 
+    /// One bit for each grid point, or `None` if every point has data
+    pub(crate) fn bitmap(&self) -> Option<&[u8]> {
+        // Predefined bitmap or no bitmap
+        (self.bitmap_indicator() != 255).then(|| &self.data[6..])
+    }
+
     /// Check if point at given index is valid (has data)
     pub fn is_valid(&self, index: usize) -> bool {
         if self.bitmap_indicator() == 255 {

@@ -6,7 +6,10 @@ use crate::utils::read_f32_from_bytes;
 use crate::{
     error::GribberishError,
     templates::template::{Template, TemplateType},
-    utils::{iter::scale_values_in_place, read_u16_from_bytes, read_u32_from_bytes},
+    utils::{
+        alloc::try_filled, bits::bits_to_bytes, ccsds::Parameters, read_u16_from_bytes,
+        read_u32_from_bytes, scaling::Scaling,
+    },
 };
 
 #[cfg(feature = "libaec")]
@@ -99,34 +102,31 @@ impl DataRepresentationTemplate<f64> for CCSDSDataRepresentationTemplate {
     }
 
     fn unpack(&self, bits: &BitSlice<u8, Msb0>) -> Result<Vec<f64>, GribberishError> {
-        let bits_per_val: usize = self.bit_count().into();
-        if bits_per_val == 0 {
+        self.unpack_bytes(&bits_to_bytes(bits), 0)
+    }
+
+    fn unpack_bytes(&self, data: &[u8], grid_points: usize) -> Result<Vec<f64>, GribberishError> {
+        let count = self.data_point_count();
+        if self.bit_count() == 0 {
             // Constant field: all values equal the reference value
-            return Ok(vec![self.reference_value() as f64; self.data_point_count()]);
+            return try_filled(self.reference_value() as f64, count, grid_points);
         }
 
-        let bytes: Vec<u8> = bits.to_bitvec().into();
-
-        let nbytes_per_sample: usize = bits_per_val.div_ceil(8);
-
-        let size = self.data_point_count() * nbytes_per_sample;
-        let mut values = extract_ccsds_data(
-            bytes,
-            self.block_size(),
-            self.ccsds_compression_options_mask(),
-            size,
-            self.reference_sample_interval(),
-            bits_per_val,
-        )?;
-
-        // The decoder returns raw samples as f64 (exact up to 32 bits), so scale
-        // them in place rather than into a second buffer.
-        scale_values_in_place(
-            &mut values,
-            self.binary_scale_factor(),
-            self.decimal_scale_factor(),
-            self.reference_value(),
-        );
-        Ok(values)
+        extract_ccsds_data(
+            data,
+            Parameters {
+                bits_per_sample: self.bit_count() as usize,
+                block_size: self.block_size() as usize,
+                rsi: self.reference_sample_interval() as usize,
+                options: self.ccsds_compression_options_mask(),
+            },
+            count,
+            grid_points,
+            Scaling::new(
+                self.binary_scale_factor(),
+                self.decimal_scale_factor(),
+                self.reference_value(),
+            ),
+        )
     }
 }

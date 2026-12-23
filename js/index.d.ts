@@ -70,9 +70,10 @@ export declare function adjustLongitudeValues(longitudes: Array<number>): Array<
  * `variable` of `"latitude"` or `"longitude"` decodes that coordinate from the
  * message's grid (without decoding the data section); anything else decodes
  * the data values. `adjustLongitudeRange` and `northUp` behave as in
- * `dataAdjusted` / `latlngAdjusted`.
+ * `dataAdjusted` / `latlngAdjusted`. When `chunkShape` is given, a message
+ * that does not fill it throws before it is decoded.
  */
-export declare function decodeZarrChunk(buffer: Uint8Array, variable?: string | undefined | null, adjustLongitudeRange?: boolean | undefined | null, northUp?: boolean | undefined | null): Float64Array
+export declare function decodeZarrChunk(buffer: Uint8Array, variable?: string | undefined | null, adjustLongitudeRange?: boolean | undefined | null, northUp?: boolean | undefined | null, chunkShape?: Array<number> | undefined | null): Float64Array
 
 /**
  * One entry of a GRIB sidecar index file (NOAA wgrib2 `.idx` or ECMWF

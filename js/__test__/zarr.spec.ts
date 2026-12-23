@@ -196,6 +196,21 @@ test('rejects a chunk shape that does not match the message', async (t) => {
   t.regex(causeMessage(error), /decoded to 259920 values, but the chunk shape \[10,10\] holds 100/)
 })
 
+test('rejects an oversized message before decoding it', async (t) => {
+  // A few hundred bytes that claim 32 GB of values.
+  const raw = messages('20260915-12-sprd-f01-63.grib2')[0].slice()
+  const view = new DataView(raw.buffer)
+  let grid = 16
+  while (raw[grid + 4] !== 3) grid += view.getUint32(grid)
+  view.setUint32(grid + 6, 4_000_000_000)
+  view.setUint32(grid + 30, 4_000_000_000)
+  view.setUint32(grid + 34, 1)
+  for (const variable of ['TMP', 'latitude', 'longitude']) {
+    const error = await t.throwsAsync(() => readChunk({ var: variable }, [10, 10], 'float64', raw))
+    t.regex(causeMessage(error), /decoded to 4000000000 values, but the chunk shape \[10,10\] holds 100/)
+  }
+})
+
 test('rejects unsupported data types and unknown configuration', (t) => {
   t.throws(() => GribberishCodec.fromConfig({}, { data_type: 'int32', shape: [1] }), {
     message: /only decodes to float32 or float64/,

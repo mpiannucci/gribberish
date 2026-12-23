@@ -2,6 +2,8 @@
 ///
 /// The BDS contains the actual packed data values.
 /// This implementation handles simple packing (most common).
+use crate::utils::alloc::{try_filled, try_zeroed};
+use crate::utils::bits::{unpack_fixed, MAX_WIDTH};
 use crate::utils::convert::{
     read_grib1_sign_magnitude_i16_from_bytes, read_ibm_f32_from_bytes, read_u24_from_bytes,
 };
@@ -68,126 +70,69 @@ impl Grib1BinaryDataSection {
         self.data[10]
     }
 
-    /// Unpack data values
+    /// Unpack data values. With a bitmap, returns one value for each of its points, NaN
+    /// where it is false; without one, returns `num_values` values.
     pub fn unpack_data(
         &self,
         num_values: usize,
         bitmap: Option<&[bool]>,
     ) -> Result<Vec<f64>, String> {
+        let Some(bitmap) = bitmap else {
+            return self.unpack(num_values, 0);
+        };
+        let present = bitmap.iter().filter(|&&is_valid| is_valid).count();
+        let mut packed = self.unpack(present, 0)?.into_iter();
+        Ok(bitmap
+            .iter()
+            .map(|&is_valid| {
+                is_valid
+                    .then(|| packed.next())
+                    .flatten()
+                    .unwrap_or(f64::NAN)
+            })
+            .collect())
+    }
+
+    /// Unpack the first `count` packed values, or fail if there are not that many. The
+    /// result has room for `capacity` values.
+    pub(crate) fn unpack(&self, count: usize, capacity: usize) -> Result<Vec<f64>, String> {
         if self.is_spherical_harmonics() || self.is_complex_packing() {
             return Err("Complex/spherical packing not yet supported".to_string());
         }
 
+        let reference = self.reference_value() as f64;
         let num_bits = self.num_bits() as usize;
         if num_bits == 0 {
             // All values are the same (reference value)
-            return Ok(vec![self.reference_value() as f64; num_values]);
+            return try_filled(reference, count, capacity).map_err(|e| e.to_string());
         }
-
-        if num_bits > 32 {
-            return Err(format!("Invalid number of bits: {}", num_bits));
+        if num_bits > MAX_WIDTH {
+            return Err(format!("Invalid number of bits: {num_bits}"));
         }
-
-        let binary_scale = self.binary_scale_factor();
-        let reference = self.reference_value() as f64;
-        let scale_factor = 2.0f64.powi(binary_scale as i32);
 
         // Data starts at byte 11
-        let data_offset = 11;
+        let packed = self.data.get(11..).unwrap_or_default();
+        let available = packed.len().saturating_mul(8) / num_bits;
+        if available < count {
+            return Err(format!(
+                "BDS holds {available} values where {count} are expected"
+            ));
+        }
 
-        // Determine how many values to unpack based on bitmap
-        let num_packed_values = if let Some(bmap) = bitmap {
-            bmap.iter().filter(|&&v| v).count()
-        } else {
-            num_values
-        };
-
-        // Size for the full grid up front so the bitmap expansion below needs
-        // no second buffer or reallocation.
-        let mut values = Vec::with_capacity(bitmap.map_or(num_packed_values, |b| b.len()));
-
-        // Unpack bit-packed values and apply Y = R + (X * 2^E)
+        // Apply Y = R + (X * 2^E)
         // where Y = unpacked value, R = reference, X = packed value, E = binary scale
-        let mut bit_offset = 0;
-        for _ in 0..num_packed_values {
-            let x = read_bits(&self.data, data_offset * 8 + bit_offset, num_bits);
-            values.push(reference + (x as f64 * scale_factor));
-            bit_offset += num_bits;
-        }
-
-        // If bitmap exists, expand to full grid with missing values, in place
-        // and back to front: point `i` takes packed value `src`, the number of
-        // valid points before it, so `src <= i` and that slot is still unread.
-        if let Some(bmap) = bitmap {
-            values.resize(bmap.len(), f64::NAN);
-            let mut src = num_packed_values;
-            for (i, &is_valid) in bmap.iter().enumerate().rev() {
-                values[i] = if is_valid {
-                    src -= 1;
-                    values[src]
-                } else {
-                    f64::NAN
-                };
-            }
-        }
-
+        let scale_factor = 2.0f64.powi(self.binary_scale_factor() as i32);
+        let mut values = try_zeroed(count, capacity).map_err(|e| e.to_string())?;
+        unpack_fixed(packed, num_bits, &mut values, |x| {
+            reference + (x as f64 * scale_factor)
+        });
         Ok(values)
     }
-}
-
-/// Read a specified number of bits from data starting at bit_offset
-fn read_bits(data: &[u8], bit_offset: usize, num_bits: usize) -> u32 {
-    if num_bits == 0 || num_bits > 32 {
-        return 0;
-    }
-
-    let byte_offset = bit_offset / 8;
-    let bit_in_byte = bit_offset % 8;
-
-    // Read enough bytes to get all the bits we need
-    let bytes_needed = (bit_in_byte + num_bits).div_ceil(8);
-
-    if byte_offset + bytes_needed > data.len() {
-        return 0;
-    }
-
-    // Read up to 5 bytes into a u64
-    let mut value = 0u64;
-    for i in 0..bytes_needed.min(8) {
-        value = (value << 8) | (data[byte_offset + i] as u64);
-    }
-
-    // Shift to align the bits we want
-    let total_bits = bytes_needed * 8;
-    let shift = total_bits - bit_in_byte - num_bits;
-    value >>= shift;
-
-    // Mask to get only the bits we want
-    let mask = (1u64 << num_bits) - 1;
-    (value & mask) as u32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_read_bits() {
-        // Test data: 0b11010011 0b10101100
-        let data = vec![0xD3, 0xAC];
-
-        // Read first 4 bits: 1101
-        assert_eq!(read_bits(&data, 0, 4), 0b1101);
-
-        // Read next 4 bits: 0011
-        assert_eq!(read_bits(&data, 4, 4), 0b0011);
-
-        // Read 8 bits starting at bit 4: 0011_1010
-        assert_eq!(read_bits(&data, 4, 8), 0b00111010);
-
-        // Read 3 bits at offset 5: 011
-        assert_eq!(read_bits(&data, 5, 3), 0b011);
-    }
 
     /// Helper function to convert IEEE float to IBM float bytes for testing
     fn ieee_to_ibm_bytes(value: f32) -> [u8; 4] {
@@ -260,5 +205,23 @@ mod tests {
         assert!((unpacked[0] - 1.0).abs() < 0.01);
         assert!((unpacked[1] - 2.0).abs() < 0.01);
         assert!((unpacked[2] - 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_unpacking_applies_bitmap_and_rejects_short_data() {
+        let mut data = vec![0u8; 14];
+        data[10] = 8;
+        data[11..14].copy_from_slice(&[1, 2, 3]);
+        let bds = Grib1BinaryDataSection::from_data(&data).unwrap();
+
+        let unpacked = bds
+            .unpack_data(4, Some(&[true, false, true, true]))
+            .unwrap();
+        assert_eq!(unpacked[..1], [1.0]);
+        assert!(unpacked[1].is_nan());
+        assert_eq!(unpacked[2..], [2.0, 3.0]);
+
+        assert!(bds.unpack_data(4, None).is_err());
+        assert!(bds.unpack_data(4, Some(&[true; 4])).is_err());
     }
 }

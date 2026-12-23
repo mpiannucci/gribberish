@@ -244,7 +244,7 @@ pub fn parse_grib_dataset<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     build_grib_dataset(
         py,
-        scan_message_metadata(data),
+        py.detach(|| scan_message_metadata(data)),
         drop_variables,
         only_variables,
         perserve_dims,
@@ -718,7 +718,7 @@ fn build_group<'py>(
             .into_iter()
             .map(|f| f.parse::<f64>().unwrap())
             .collect::<Vec<_>>();
-        verticals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        verticals.sort_by(f64::total_cmp);
 
         let vertical_steps_key = verticals
             .iter()
@@ -998,7 +998,7 @@ fn build_group<'py>(
             .into_iter()
             .map(|f| f.parse::<f64>().unwrap())
             .collect::<Vec<_>>();
-        thresholds.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        thresholds.sort_by(f64::total_cmp);
 
         let threshold_key = thresholds
             .iter()
@@ -1151,13 +1151,13 @@ fn build_group<'py>(
                 .unwrap();
             longitude.set_item("values", lngs_array).unwrap();
         } else {
-            let (lat, lng) = first.2.latlng();
+            let (lat, lng) = py.detach(|| first.2.latlng());
             let lats = PyArray::from_vec(py, lat);
-            let lats = lats.reshape([grid_shape.0, grid_shape.1]).unwrap();
+            let lats = lats.reshape([grid_shape.0, grid_shape.1])?;
             latitude.set_item("values", lats).unwrap();
 
             let lngs = PyArray::from_vec(py, lng);
-            let lngs = lngs.reshape([grid_shape.0, grid_shape.1]).unwrap();
+            let lngs = lngs.reshape([grid_shape.0, grid_shape.1])?;
             longitude.set_item("values", lngs).unwrap();
         }
 
@@ -1351,39 +1351,29 @@ fn build_group<'py>(
         data_var.set_item("attrs", var_metadata).unwrap();
         data_var.set_item("dims", dims).unwrap();
 
-        let mut v_sorted = v.clone();
-        v_sorted.sort_by(|a, b| {
-            let a = mapping.get(a).unwrap();
-            let b = mapping.get(b).unwrap();
-            let a_threshold = probability_threshold(&a.2).unwrap_or(0.0);
-            let b_threshold = probability_threshold(&b.2).unwrap_or(0.0);
-            (
-                a.2.forecast_date,
-                a.2.first_fixed_surface_value.unwrap_or(0.0),
-                a.2.second_fixed_surface_value.unwrap_or(0.0),
-                a.2.perturbation_number.unwrap_or(0),
-                a.2.percentile_value.unwrap_or(0),
-                format!("{:.5}", a_threshold),
-            )
-                .partial_cmp(&(
-                    b.2.forecast_date,
-                    b.2.first_fixed_surface_value.unwrap_or(0.0),
-                    b.2.second_fixed_surface_value.unwrap_or(0.0),
-                    b.2.perturbation_number.unwrap_or(0),
-                    b.2.percentile_value.unwrap_or(0),
-                    format!("{:.5}", b_threshold),
-                ))
-                .unwrap()
-        });
+        // The key holds a formatted threshold, so work each out once rather than for
+        // every comparison.
+        let mut v_sorted = v
+            .iter()
+            .map(|k| {
+                let message = mapping.get(k).unwrap();
+                let meta = &message.2;
+                let key = (
+                    meta.forecast_date,
+                    meta.first_fixed_surface_value.unwrap_or(0.0),
+                    meta.second_fixed_surface_value.unwrap_or(0.0),
+                    meta.perturbation_number.unwrap_or(0),
+                    meta.percentile_value.unwrap_or(0),
+                    format!("{:.5}", probability_threshold(meta).unwrap_or(0.0)),
+                );
+                (key, message)
+            })
+            .collect::<Vec<_>>();
+        v_sorted.sort_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap());
 
         let offsets = v_sorted
             .iter()
-            .map(|chunk| {
-                (
-                    mapping.get(chunk).unwrap().1,
-                    mapping.get(chunk).unwrap().2.message_size,
-                )
-            })
+            .map(|(_, message)| (message.1, message.2.message_size))
             .collect::<Vec<_>>();
 
         let array = PyDict::new(py);

@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 
 use itertools::Itertools;
-use mappers::{projections::LambertConformalConic, Projection, ProjectionError};
+use mappers::{Projection, ProjectionError};
 
-use crate::utils::projections::{mercator::Mercator, polar_stereographic::PolarStereographic};
+use crate::utils::projections::{
+    lambert_conformal::LambertConformal, mercator::Mercator,
+    polar_stereographic::PolarStereographic,
+};
 
 #[derive(Clone, Debug)]
 pub struct PlateCareeProjection {
@@ -18,7 +21,7 @@ pub struct PlateCareeProjection {
 /// [`GridProjection::inverse_project`] and never learn which one it holds.
 #[derive(Clone, Copy, Debug)]
 pub enum GridProjection {
-    LambertConformalConic(LambertConformalConic),
+    LambertConformalConic(LambertConformal),
     PolarStereographic(PolarStereographic),
     Mercator(Mercator),
 }
@@ -50,6 +53,62 @@ pub struct ProjectedGrid {
     pub projection: GridProjection,
     pub projection_name: String,
     pub projection_params: HashMap<String, f64>,
+}
+
+impl ProjectedGrid {
+    /// Latitude and longitude of every point, row by row.
+    ///
+    /// A point the projection cannot invert (e.g. mappers' `InverseProjectionImpossible`)
+    /// becomes NaN rather than panicking, so the arrays keep the grid's shape. A panic
+    /// here aborts the host process in the JS bindings.
+    fn lat_lng(&self) -> (Vec<f64>, Vec<f64>) {
+        // Match on the projection once rather than for every point.
+        match &self.projection {
+            GridProjection::LambertConformalConic(p) => self.inverse_project_points(p),
+            GridProjection::PolarStereographic(p) => self.inverse_project_points(p),
+            GridProjection::Mercator(p) => {
+                // Rows are parallels and columns are meridians, so there is only one
+                // latitude and one longitude to work out for each.
+                let row: Vec<f64> = self
+                    .x
+                    .coordinates()
+                    .map(|x| p.inverse_longitude(x))
+                    .collect();
+                let mut lats = Vec::with_capacity(self.x.count * self.y.count);
+                let mut lngs = Vec::with_capacity(self.x.count * self.y.count);
+                for y in self.y.coordinates() {
+                    let lat = p.inverse_latitude(y);
+                    // Both coordinates are NaN where either is invalid.
+                    for &lng in &row {
+                        let valid = lat.is_finite() && lng.is_finite();
+                        lats.push(if valid { lat } else { f64::NAN });
+                        lngs.push(if valid { lng } else { f64::NAN });
+                    }
+                }
+                (lats, lngs)
+            }
+        }
+    }
+
+    fn inverse_project_points(&self, projection: &impl Projection) -> (Vec<f64>, Vec<f64>) {
+        let columns: Vec<f64> = self.x.coordinates().collect();
+        let mut lats = vec![0.0; self.x.count * self.y.count];
+        let mut lngs = vec![0.0; self.x.count * self.y.count];
+        if columns.is_empty() {
+            return (lats, lngs);
+        }
+        let rows = lats
+            .chunks_exact_mut(columns.len())
+            .zip(lngs.chunks_exact_mut(columns.len()));
+        for (y, (lats, lngs)) in self.y.coordinates().zip(rows) {
+            for ((&x, lat), lng) in columns.iter().zip(lats).zip(lngs) {
+                (*lng, *lat) = projection
+                    .inverse_project(x, y)
+                    .unwrap_or((f64::NAN, f64::NAN));
+            }
+        }
+        (lats, lngs)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -88,27 +147,7 @@ impl LatLngProjection {
                     .collect();
                 (lats, lngs)
             }
-            LatLngProjection::Projected(projection) => projection
-                .y
-                .clone()
-                .flat_map(|y_coord| {
-                    let mut x = projection.x.clone();
-                    x.current_index = 0;
-                    x.clone()
-                        .map(|x_coord| {
-                            // A point the projection cannot invert (e.g. mappers'
-                            // `InverseProjectionImpossible`) becomes NaN rather than
-                            // panicking, so the arrays keep the grid's shape. A panic
-                            // here aborts the host process in the JS bindings.
-                            let (lng, lat) = projection
-                                .projection
-                                .inverse_project(x_coord, y_coord)
-                                .unwrap_or((f64::NAN, f64::NAN));
-                            (lat, lng)
-                        })
-                        .collect::<Vec<(f64, f64)>>()
-                })
-                .unzip(),
+            LatLngProjection::Projected(projection) => projection.lat_lng(),
         }
     }
 
@@ -118,10 +157,10 @@ impl LatLngProjection {
     /// eligibility rules and how the roll is chosen.
     fn longitude_wrap_roll(&self) -> Option<usize> {
         match self {
-            // For a regular grid `lat_lng().1` is the 1-D longitude axis; for a
+            // For a regular grid `x` is the 1-D longitude axis of `lat_lng`; for a
             // projected grid it is the full flattened field, which is never
             // eligible, so short-circuit it.
-            LatLngProjection::PlateCaree(_) => wrap_roll(&self.lat_lng().1),
+            LatLngProjection::PlateCaree(_) => wrap_roll(&self.x()),
             LatLngProjection::Projected(_) => None,
         }
     }
@@ -135,6 +174,16 @@ impl LatLngProjection {
         match self {
             LatLngProjection::PlateCaree(p) => p.latitudes.step > 0.0,
             LatLngProjection::Projected(p) => p.y.step > 0.0,
+        }
+    }
+
+    /// How many values [`lat_lng`](Self::lat_lng) returns for the latitude and the
+    /// longitude, without working them out.
+    pub fn lat_lng_lengths(&self) -> (usize, usize) {
+        let (ny, nx) = self.dims();
+        match self {
+            LatLngProjection::PlateCaree(_) => (ny, nx),
+            LatLngProjection::Projected(_) => (ny * nx, ny * nx),
         }
     }
 
@@ -353,10 +402,16 @@ impl RegularCoordinateIterator {
         Self {
             start,
             step,
-            end: start + (step * (count - 1) as f64),
+            end: start + (step * count.saturating_sub(1) as f64),
             current_index: 0,
             count,
         }
+    }
+
+    /// Every coordinate, wherever this iterator has got to.
+    fn coordinates(&self) -> impl Iterator<Item = f64> {
+        let (start, step) = (self.start, self.step);
+        (0..self.count).map(move |index| start + step * index as f64)
     }
 }
 
@@ -480,7 +535,7 @@ fn rotate_left(values: &[f64], roll: usize) -> Vec<f64> {
 /// buffer. Leaves the buffer unchanged if `roll` is a no-op or the dimensions
 /// don't match its length.
 fn rotate_rows_left(data: &mut [f64], ny: usize, nx: usize, roll: usize) {
-    if nx == 0 || roll.is_multiple_of(nx) || ny * nx != data.len() {
+    if nx == 0 || roll.is_multiple_of(nx) || ny.checked_mul(nx) != Some(data.len()) {
         return;
     }
     let roll = roll % nx;
@@ -493,7 +548,7 @@ fn rotate_rows_left(data: &mut [f64], ny: usize, nx: usize, roll: usize) {
 /// columns within each row untouched. Leaves the buffer unchanged if the
 /// dimensions don't match its length.
 fn reverse_rows(data: &mut [f64], ny: usize, nx: usize) {
-    if nx == 0 || ny * nx != data.len() {
+    if nx == 0 || ny.checked_mul(nx) != Some(data.len()) {
         return;
     }
     for r in 0..ny / 2 {
@@ -895,9 +950,10 @@ mod tests {
     /// and `inf` (which inverts to the south pole).
     fn lambert_grid_with_unprojectable_row() -> super::LatLngProjection {
         use super::{GridProjection, ProjectedGrid, RegularCoordinateIterator};
-        use mappers::{projections::LambertConformalConic, Ellipsoid};
+        use crate::utils::projections::lambert_conformal::LambertConformal;
+        use mappers::Ellipsoid;
 
-        let lcc = LambertConformalConic::new(-97.5, 38.5, 38.5, 38.5, Ellipsoid::WGS84).unwrap();
+        let lcc = LambertConformal::new(-97.5, 38.5, 38.5, 38.5, Ellipsoid::WGS84).unwrap();
         super::LatLngProjection::Projected(ProjectedGrid {
             x: RegularCoordinateIterator::new(-1_000_000.0, 3_000.0, 3),
             y: RegularCoordinateIterator::new(0.0, f64::INFINITY, 2),
@@ -949,9 +1005,10 @@ mod tests {
     /// An HRRR-like Lambert conformal grid that projects cleanly everywhere.
     fn lambert_grid() -> super::LatLngProjection {
         use super::{GridProjection, ProjectedGrid, RegularCoordinateIterator};
-        use mappers::{projections::LambertConformalConic, Ellipsoid, Projection};
+        use crate::utils::projections::lambert_conformal::LambertConformal;
+        use mappers::{Ellipsoid, Projection};
 
-        let lcc = LambertConformalConic::new(-97.5, 38.5, 38.5, 38.5, Ellipsoid::WGS84).unwrap();
+        let lcc = LambertConformal::new(-97.5, 38.5, 38.5, 38.5, Ellipsoid::WGS84).unwrap();
         // HRRR's first grid point.
         let (x0, y0) = lcc.project(-122.719528, 21.138123).unwrap();
         super::LatLngProjection::Projected(ProjectedGrid {
