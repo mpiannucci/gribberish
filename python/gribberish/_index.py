@@ -112,17 +112,33 @@ def fetch_index_entries(store, path, use_index="auto"):
 
 def select_ranges(entries, only_variables, drop_variables):
     """Byte ranges (offset -> length) of the messages the variable filters
-    might keep. Pushdown is conservative: a message is skipped only when its
-    index entry proves the filters drop it; the full filters still run over
-    the fetched messages. Submessage entries share one byte range."""
+    might keep, plus whether the ``only_variables`` filter could be pushed
+    down into the index. Submessage entries share one byte range.
+
+    The index and the decoded output do not always share a naming domain (the
+    ECMWF index writes ``t`` where gribberish decodes ``tmp``), so the ``only``
+    filter is pushed down only when *every* requested name matches at least one
+    index entry case-insensitively. Otherwise the entry set is kept intact for
+    the decoded-name parser to filter; a requested name that matches nothing in
+    the index cannot be proven absent. ``drop_variables`` matches in both cases
+    and entries with ``var is None`` are always kept. Returns
+    ``(ranges, only_pushed)``."""
     only = {v.lower() for v in only_variables} if only_variables else None
     drop = {v.lower() for v in drop_variables} if drop_variables else set()
+
+    only_pushed = False
+    if only is not None:
+        index_vars = {e.var.lower() for e in entries if e.var is not None}
+        only_pushed = only.issubset(index_vars)
+
     ranges = {}
     for entry in entries:
         var = entry.var.lower() if entry.var is not None else None
-        if var is not None and (var in drop or (only is not None and var not in only)):
+        if var is not None and var in drop:
+            continue
+        if only_pushed and var is not None and var not in only:
             continue
         ranges[entry.offset] = entry.length
     if not ranges:
         raise ValueError("No variables remain after filtering")
-    return ranges
+    return ranges, only_pushed

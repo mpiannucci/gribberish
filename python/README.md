@@ -168,10 +168,12 @@ Notes:
   `drop_variables`; with no filters every message is still fetched.
   Attribute filters (`filter_by_attrs`, ...) are not matched against the
   index — they are applied after fetching, so they are always exact.
-- Index variable names occasionally differ from gribberish's (e.g. NOAA
-  writes `CLMR` where gribberish uses `CLWMR`). If a filtered variable is
-  unexpectedly missing, open without filters or without `use_index` to
-  compare.
+- Index variable names occasionally differ from gribberish's (e.g. the ECMWF
+  index writes `t` where gribberish decodes `tmp`, NOAA writes `CLMR` where
+  gribberish uses `CLWMR`). With `use_index`, `only_variables` may use index
+  names (`t`) or decoded names (`tmp`): when every requested name matches the
+  index, filtering is pushed down to the byte ranges; otherwise gribberish
+  fetches the candidate messages and filters by decoded name.
 - cfgrib also writes files ending in `.idx` next to GRIB files — those are
   pickled cfgrib caches, unrelated to NOAA inventories, and not supported.
 

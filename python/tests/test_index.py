@@ -5,9 +5,13 @@ import pytest
 xr = pytest.importorskip("xarray")
 
 from gribberish import parse_grib_index
+from gribberish import _index
 
 GRIB = Path(__file__).resolve().parents[2] / "test-data" / "gfswave.t18z.atlocn.0p16.f001.grib2"
 IDX = GRIB.with_name(GRIB.name + ".idx")
+
+AIFS = Path(__file__).resolve().parents[2] / "test-data" / "aifs-single-t500.grib2"
+AIFS_INDEX = AIFS.with_name(AIFS.stem + ".index")
 
 
 def test_use_index_matches_full_scan():
@@ -41,3 +45,58 @@ def test_use_index_matches_full_scan():
     )
     with pytest.raises(ValueError, match="use_index must be"):
         xr.open_dataset(str(no_idx), engine="gribberish", use_index=True)
+
+
+def test_use_index_only_variables_accepts_decoded_name():
+    """The ECMWF index names the temperature field ``t``; gribberish decodes it
+    as ``tmp``. Filtering by the *decoded* name must work: ``select_ranges``
+    finds no ``tmp`` entry so it keeps the message for the decoded-name parser,
+    which then filters it. The result matches a plain full scan."""
+    plain = xr.open_dataset(str(AIFS), collapse_groups=True)
+    ds = xr.open_dataset(
+        str(AIFS),
+        engine="gribberish",
+        use_index=".index",
+        only_variables=["tmp"],
+        collapse_groups=True,
+    )
+    assert set(ds.data_vars) == {"tmp"}
+    xr.testing.assert_identical(ds, plain)
+
+
+def test_use_index_only_variables_accepts_index_name():
+    """Filtering by the *index* name (``t``) pushes the filter down to the byte
+    ranges; the decoded variable is still ``tmp``. The result matches a plain
+    full scan."""
+    plain = xr.open_dataset(str(AIFS), collapse_groups=True)
+    ds = xr.open_dataset(
+        str(AIFS),
+        engine="gribberish",
+        use_index=".index",
+        only_variables=["t"],
+        collapse_groups=True,
+    )
+    assert set(ds.data_vars) == {"tmp"}
+    xr.testing.assert_identical(ds, plain)
+
+
+def test_select_ranges_only_pushed():
+    """Unit check of the pushdown rule: ``only_pushed`` is True only when every
+    requested name matches an index entry. The ECMWF fixture's index var is
+    ``t``; ``["t"]`` pushes down, ``["tmp"]`` (a decoded-only name) does not and
+    keeps every entry for the decoded-name parser. The NOAA fixture's index vars
+    match ``["wind", "htsgw"]`` case-insensitively, so it pushes down."""
+    ecmwf = parse_grib_index(AIFS_INDEX.read_text(), file_size=None)
+    all_ranges = {e.offset: e.length for e in ecmwf}
+
+    ranges, pushed = _index.select_ranges(ecmwf, ["t"], None)
+    assert pushed is True
+    assert ranges == all_ranges
+
+    ranges, pushed = _index.select_ranges(ecmwf, ["tmp"], None)
+    assert pushed is False
+    assert ranges == all_ranges
+
+    noaa = parse_grib_index(IDX.read_text(), file_size=GRIB.stat().st_size)
+    _, pushed = _index.select_ranges(noaa, ["wind", "htsgw"], None)
+    assert pushed is True
