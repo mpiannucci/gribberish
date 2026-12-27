@@ -261,6 +261,27 @@ def test_use_index_matches_full_scan():
     )
 
 
+def test_use_index_only_variables_name_domain():
+    """The ECMWF ``.index`` names the temperature field ``t``; gribberish decodes
+    it as ``tmp``. Filtering by the *index* name pushes the filter down to byte
+    ranges, and the manifest still points back at the real message — the same
+    chunk (offset 0, length 599680) the full-scan parser produces."""
+    fname = "aifs-single-t500.grib2"
+    vds = _collapsed_store_for(
+        fname, use_index=".index", only_variables=["t"]
+    ).to_virtual_dataset()
+    assert set(vds.data_vars) == {"tmp"}
+
+    entries = list(vds["tmp"].data.manifest.dict().values())
+    assert len(entries) == 1
+    assert entries[0]["offset"] == 0
+    assert entries[0]["length"] == 599680
+
+    # same manifest as the full-scan parser (no index, no filter)
+    full = _collapsed_store_for(fname).to_virtual_dataset()
+    assert vds["tmp"].data.manifest == full["tmp"].data.manifest
+
+
 def test_adjust_longitude_range_global_grid():
     """Opt-in longitude wrap: a 0–360° GFS grid becomes a monotonic −180…180°
     store whose data is rolled to match, so a box straddling the prime meridian

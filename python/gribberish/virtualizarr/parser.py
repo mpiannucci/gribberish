@@ -443,8 +443,19 @@ class GribberishParser:
         )
 
     def _parse_via_index(self, store, path: str, entries) -> dict[str, Any]:
-        ranges = select_ranges(entries, self.only_variables, self.drop_variables)
+        ranges, only_pushed = select_ranges(
+            entries, self.only_variables, self.drop_variables
+        )
         starts, sizes = list(ranges), list(ranges.values())
+
+        # When the index selection already enforced only_variables (every
+        # requested name matched an index entry), drop it from the parse so the
+        # decoded-name parser does not re-filter by a name that may differ from
+        # the index's (e.g. index `t` vs. decoded `tmp`). The other filters,
+        # including drop_variables, are untouched.
+        filter_kwargs = self._filter_kwargs()
+        if only_pushed:
+            filter_kwargs["only_variables"] = None
 
         # Header windows carry all the metadata (sections 0-5). A window can
         # fall short (oversized grid definition, GRIB1) — retry with the whole
@@ -461,7 +472,7 @@ class GribberishParser:
             ]
             try:
                 return parse_grib_dataset_from_headers(
-                    messages, **self._filter_kwargs()
+                    messages, **filter_kwargs
                 )
             except ValueError as err:
                 if "message header" not in str(err):

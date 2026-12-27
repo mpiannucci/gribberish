@@ -96,12 +96,13 @@ def _node_to_dataset(node, filename_or_obj, storage_options):
 
 def _read_grib_bytes(store, path, use_index, only_variables, drop_variables):
     """Read the whole file, or — via a sidecar index — only the byte ranges of
-    messages the variable filters might keep. Returns the bytes plus a map of
+    messages the variable filters might keep. Returns the bytes, a map of
     buffer offset -> offset in the real file (None when the file was read
-    whole and offsets already match)."""
+    whole and offsets already match), and whether the ``only_variables``
+    filter was pushed down into the index (False without an index)."""
     obstore = _import_obstore()
     if not use_index:
-        return obstore.get(store, path).bytes().to_bytes(), None
+        return obstore.get(store, path).bytes().to_bytes(), None, False
 
     from gribberish import _index
 
@@ -113,10 +114,12 @@ def _read_grib_bytes(store, path, use_index, only_variables, drop_variables):
         entries = _index.fetch_index_entries(store, path, use_index)
     except (FileNotFoundError, ValueError):
         if use_index == "auto":
-            return obstore.get(store, path).bytes().to_bytes(), None
+            return obstore.get(store, path).bytes().to_bytes(), None, False
         raise
 
-    ranges = _index.select_ranges(entries, only_variables, drop_variables)
+    ranges, only_pushed = _index.select_ranges(
+        entries, only_variables, drop_variables
+    )
     # Small coalesce so the gaps between kept messages — the messages we
     # filtered out — don't get transferred anyway.
     chunks = _index.get_ranges_batched(
@@ -127,7 +130,7 @@ def _read_grib_bytes(store, path, use_index, only_variables, drop_variables):
     for file_offset, chunk in zip(ranges, chunks):
         file_offsets[len(buffer)] = file_offset
         buffer.extend(chunk)
-    return bytes(buffer), file_offsets
+    return bytes(buffer), file_offsets, only_pushed
 
 
 def _remap_offsets(tree, file_offsets):
@@ -197,13 +200,17 @@ class GribberishBackend(BackendEntrypoint):
                only_variables, perserve_dims, filter_by_attrs,
                filter_by_variable_attrs, use_index, collapse_groups):
         store, path = _store_and_path(filename_or_obj, storage_options)
-        raw_data, file_offsets = _read_grib_bytes(
+        raw_data, file_offsets, only_pushed = _read_grib_bytes(
             store, path, use_index, only_variables, drop_variables
         )
         tree = parse_grib_dataset(
             raw_data,
             drop_variables=drop_variables,
-            only_variables=only_variables,
+            # When the index selection already enforced only_variables (every
+            # requested name matched an index entry), drop it here so the
+            # decoded-name parser does not re-filter by a name that may differ
+            # from the index's (e.g. index `t` vs. decoded `tmp`).
+            only_variables=None if only_pushed else only_variables,
             perserve_dims=perserve_dims,
             filter_by_attrs=filter_by_attrs,
             filter_by_variable_attrs=filter_by_variable_attrs,
